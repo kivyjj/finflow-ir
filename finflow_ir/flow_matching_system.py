@@ -237,7 +237,7 @@ class FlowMatchingSystem(nn.Module):
             risk_logits_p = self.risk_head(risk_input_p).squeeze(-1)
             risk_loss_path = F.binary_cross_entropy_with_logits(risk_logits_p, risk_label, pos_weight=pos_weight_tensor)
 
-            risk_loss = 0.5 * risk_loss_teacher + 0.5 * risk_loss_path
+            risk_loss = 1.0 * risk_loss_teacher + 0.5 * risk_loss_path
             #---------------abalation studies----------------------------
             # risk_loss = F.binary_cross_entropy_with_logits(risk_logits_p, risk_label, pos_weight=pos_weight_tensor)
             # ---------------abalation studies---------------------------

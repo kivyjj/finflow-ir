@@ -1,4 +1,4 @@
-name: mdfm
+name: finflow-ir
 channels:
   - pytorch
   - nvidia
@@ -32,6 +32,5 @@ dependencies:
     - wandb==0.17.3
     - kaleido
     - torch
-    - umap
     - seaborn
     - tslearn
