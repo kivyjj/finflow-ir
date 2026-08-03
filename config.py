@@ -112,7 +112,7 @@ class Config:
     FANNIE_MAE_OUTPUT: str = "/Users/xuyayun/PycharmProjects/finflow/dataset/Fannie Mae/Q3.csv"
     FANNIE_MAE_TABULAR_OUT: str = "/Users/xuyayun/PycharmProjects/finflow/dataset/Fannie Mae/fannie_mae_tabular.csv"
     FANNIE_MAE_SEQUENCE_OUT: str = "/Users/xuyayun/PycharmProjects/finflow/dataset/Fannie Mae/fannie_mae_sequence.csv"
-    SAMPLE_SIZE: Optional[int] = 50000
+    SAMPLE_SIZE: Optional[int] = 300000
     wandb_csv_path: str = "//dataset/input/wandb/"
 
     def to_dict(self):
