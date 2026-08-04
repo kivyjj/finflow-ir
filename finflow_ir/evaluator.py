@@ -9,6 +9,7 @@ from sklearn.metrics import (
     recall_score,
     precision_score  # 🚀 新增：导入精确率评估函数
 )
+from sklearn.preprocessing import OneHotEncoder
 from sklearn.metrics.pairwise import linear_kernel
 from scipy.stats import ks_2samp
 from tslearn.metrics import dtw
@@ -76,6 +77,68 @@ class Evaluator:
         ks_stat, _ = ks_2samp(prob_good, prob_bad)
         return ks_stat
 
+    # =========================================================
+    # 🚀 纯新增：BDHD 非线性跨结构依赖计算引擎
+    # =========================================================
+    @staticmethod
+    def _rbf_kernel(X, gamma=None):
+        X_sq = np.sum(X ** 2, axis=1, keepdims=True)
+        D_sq = X_sq + X_sq.T - 2 * np.dot(X, X.T)
+        D_sq = np.maximum(D_sq, 0.0)
+        if gamma is None:
+            median_dist = np.median(D_sq)
+            gamma = 1.0 / (median_dist + 1e-8) if median_dist > 0 else 1.0
+        return np.exp(-gamma * D_sq)
+
+    @classmethod
+    def compute_hsic(cls, X, Y):
+        N = X.shape[0]
+        if N < 2:
+            return 0.0
+        K = cls._rbf_kernel(X)
+        L = cls._rbf_kernel(Y)
+
+        H = np.eye(N) - (1.0 / N) * np.ones((N, N))
+        K_c = np.dot(H, np.dot(K, H))
+        L_c = np.dot(H, np.dot(L, H))
+
+        hsic_val = np.trace(np.dot(K_c, L_c)) / ((N - 1) ** 2 + 1e-8)
+        return max(0.0, float(hsic_val))
+
+    @classmethod
+    def compute_bdhd(cls, real_num, real_cat, real_seq_stat, restored_num, restored_cat, restored_seq_stat, sample_size=2000):
+        try:
+            enc = OneHotEncoder(handle_unknown='ignore', sparse_output=False)
+            enc.fit(real_cat)
+            real_cat_onehot = enc.transform(real_cat)
+            restored_cat_onehot = enc.transform(restored_cat)
+
+            real_tab = np.hstack([real_num, real_cat_onehot])
+            restored_tab = np.hstack([restored_num, restored_cat_onehot])
+
+            N = min(sample_size, real_tab.shape[0], restored_tab.shape[0])
+            if N < 10:
+                return 0.0
+
+            idx_real = np.random.choice(real_tab.shape[0], N, replace=False)
+            idx_res = np.random.choice(restored_tab.shape[0], N, replace=False)
+
+            sample_real_tab, sample_real_seq = real_tab[idx_real], real_seq_stat[idx_real]
+            sample_res_tab, sample_res_seq = restored_tab[idx_res], restored_seq_stat[idx_res]
+
+            real_hsic = cls.compute_hsic(sample_real_tab, sample_real_seq)
+            restored_hsic = cls.compute_hsic(sample_res_tab, sample_res_seq)
+
+            diff = np.abs(real_hsic - restored_hsic) / (real_hsic + restored_hsic + 1e-8)
+            ratio = restored_hsic / (real_hsic + 1e-8)
+            strength_penalty = max(0.0, 0.5 - ratio)
+
+            bdhd_score = diff + 0.5 * strength_penalty
+            return float(bdhd_score)
+        except Exception as e:
+            print(f"⚠️ [BDHD 计算提示]: {str(e)}")
+            return 0.0
+
     @torch.no_grad()
     def evaluate(self, val_loader):
         """
@@ -84,9 +147,13 @@ class Evaluator:
         """
         self.system.eval()
 
-        # --- 容器初始化 ---
+        # --- 容器初始化 (100% 保留原有) ---
         all_h0, all_h1_gt, all_h_restore = [], [], []
         all_risk_probs, all_risk_labels = [], []
+
+        # 🚀 纯新增：BDHD 全量物理属性与时序统计量收集容器
+        all_gt_num, all_gt_cat, all_gt_seq_stat = [], [], []
+        all_res_num, all_res_cat, all_res_seq_stat = [], [], []
 
         # 类别型插补隔离容器
         num_cat_cols = len(self.system.decoder.static_cat_heads)
@@ -132,17 +199,41 @@ class Evaluator:
             # 2. Student: 执行残缺推断与复原
             risk_probs, out_num, out_cat_logits, out_seq, h_restore, h0 = self.system(batch_dict, mode='predict_and_impute')
 
-            # 收集 CKA 与几何对齐评估数据
+            # 收集 CKA 与几何对齐评估数据 (100% 保留)
             all_h0.append(h0.cpu().numpy())
             all_h1_gt.append(h1_gt.cpu().numpy())
             all_h_restore.append(h_restore.cpu().numpy())
 
-            # 收集分类数据
+            # 收集分类数据 (100% 保留)
             if 'risk_label' in batch_dict:
                 all_risk_probs.append(risk_probs.cpu().numpy())
                 all_risk_labels.append(batch_dict['risk_label'].cpu().numpy())
 
-            # 3. 收集数值型插补误差
+            # 🚀 纯新增：收集用于 BDHD 计算的全量物理属性与时序统计量
+            all_gt_num.append(gt_num.cpu().numpy())
+            all_gt_cat.append(gt_cat.cpu().numpy())
+
+            out_cat_preds_batch = np.column_stack([
+                torch.argmax(logits, dim=-1).cpu().numpy() for logits in out_cat_logits
+            ])
+            all_res_num.append(out_num.cpu().numpy())
+            all_res_cat.append(out_cat_preds_batch)
+
+            if seq_padding_mask is not None:
+                mask_exp = seq_padding_mask.unsqueeze(-1)
+                gt_seq_mean = (gt_seq * mask_exp).sum(dim=1) / mask_exp.sum(dim=1).clamp(min=1)
+                out_seq_mean = (out_seq * mask_exp).sum(dim=1) / mask_exp.sum(dim=1).clamp(min=1)
+            else:
+                gt_seq_mean = gt_seq.mean(dim=1)
+                out_seq_mean = out_seq.mean(dim=1)
+
+            gt_seq_std = gt_seq.std(dim=1)
+            out_seq_std = out_seq.std(dim=1)
+
+            all_gt_seq_stat.append(np.hstack([gt_seq_mean.cpu().numpy(), gt_seq_std.cpu().numpy()]))
+            all_res_seq_stat.append(np.hstack([out_seq_mean.cpu().numpy(), out_seq_std.cpu().numpy()]))
+
+            # 3. 收集数值型插补误差 (100% 保留)
             if "eval_mask_t_num" in batch_dict:
                 eval_mask_num = batch_dict["eval_mask_t_num"].to(self.device)
             else:
@@ -159,7 +250,7 @@ class Evaluator:
                 # 收集用于计算真值标准差的物理格点
                 all_gt_num_eval.append(gt_num[eval_mask_num == 1.0].cpu().numpy())
 
-            # 统计类别型插补误差 (严格实施列隔离收集)
+            # 统计类别型插补误差 (严格实施列隔离收集) (100% 保留)
             if "eval_mask_t_cat" in batch_dict:
                 eval_mask_cat = batch_dict["eval_mask_t_cat"].to(self.device)
             else:
@@ -173,7 +264,7 @@ class Evaluator:
                     col_cat_preds[i].extend(preds.cpu().numpy())
                     col_cat_labels[i].extend(labels.cpu().numpy())
 
-            # 统计时序插补误差
+            # 统计时序插补误差 (100% 保留)
             if "eval_mask_s_feat" in batch_dict:
                 eval_mask_s = batch_dict["eval_mask_s_feat"].to(self.device)
             else:
@@ -191,7 +282,7 @@ class Evaluator:
                 seq_mae_sum += seq_ae.sum().item()
                 seq_count += eval_mask_s.sum().item()
 
-            # 统计时序 DTW 距离
+            # 统计时序 DTW 距离 (100% 保留)
             valid_missing_time_steps = (eval_mask_s.sum(dim=-1) > 0).float() if seq_padding_mask is None else (
                                                                                                                       eval_mask_s.sum(
                                                                                                                           dim=-1) > 0).float() * seq_padding_mask
@@ -210,14 +301,14 @@ class Evaluator:
                 dtw_distances.append(dist)
 
         # =========================================================
-        # 👑 四维指标精密结算
+        # 👑 四维指标精密结算 (原汁原味全保留)
         # =========================================================
         h0_np = np.vstack(all_h0)
         h1_gt_np = np.vstack(all_h1_gt)
         h_restore_np = np.vstack(all_h_restore)
 
         # ---------------------------------------------------------
-        # Pillar 1: Latent State Fidelity (隐空间几何保真度)
+        # Pillar 1: Latent State Fidelity (隐空间几何保真度 - 100% 完整保留)
         # ---------------------------------------------------------
         sample_size = min(5000, h1_gt_np.shape[0])
         idx = np.random.choice(h1_gt_np.shape[0], sample_size, replace=False)
@@ -226,17 +317,33 @@ class Evaluator:
         cka_score = self.compute_cka(h1_gt_np[idx], h_restore_np[idx])
         cosine_sim, l2_dist = self.compute_latent_metrics(h1_gt_np[idx], h_restore_np[idx])
 
-        # 🚀 对照组二：残缺原状态 h0 vs. 完备参考状态 h1 (Base Missingness)
+        # 🚀 对照组二：残缺原状态 h0 vs. 完备参考状态 h1 (Base Missingness) (原汁原味全保留)
         cka_h0 = self.compute_cka(h1_gt_np[idx], h0_np[idx])
         cosine_h0, l2_h0 = self.compute_latent_metrics(h1_gt_np[idx], h0_np[idx])
 
         # ---------------------------------------------------------
-        # Pillar 3: Imputation Quality - Numerical (数值表格重构)
+        # 🚀 纯新增：BDHD 依赖保持度精算
+        # ---------------------------------------------------------
+        gt_num_full = np.vstack(all_gt_num)
+        gt_cat_full = np.vstack(all_gt_cat)
+        gt_seq_stat_full = np.vstack(all_gt_seq_stat)
+
+        res_num_full = np.vstack(all_res_num)
+        res_cat_full = np.vstack(all_res_cat)
+        res_seq_stat_full = np.vstack(all_res_seq_stat)
+
+        bdhd_discrepancy = self.compute_bdhd(
+            gt_num_full, gt_cat_full, gt_seq_stat_full,
+            res_num_full, res_cat_full, res_seq_stat_full,
+            sample_size=2000
+        )
+
+        # ---------------------------------------------------------
+        # Pillar 3: Imputation Quality - Numerical (100% 完整保留)
         # ---------------------------------------------------------
         rmse = np.sqrt(num_mse_sum / num_count) if num_count > 0 else 0.0
         mae = num_mae_sum / num_count if num_count > 0 else 0.0
 
-        # 动态计算真实数值分布的标准差，确保 NRMSE 绝对严谨
         if len(all_gt_num_eval) > 0:
             gt_num_eval_flat = np.concatenate(all_gt_num_eval)
             std_gt_num = np.std(gt_num_eval_flat) if len(gt_num_eval_flat) > 0 else 1.0
@@ -245,7 +352,7 @@ class Evaluator:
         nrmse = rmse / (std_gt_num + 1e-8)
 
         # ---------------------------------------------------------
-        # Pillar 3: Imputation Quality - Categorical (类别表格重构)
+        # Pillar 3: Imputation Quality - Categorical (100% 完整保留)
         # ---------------------------------------------------------
         column_accuracies = []
         column_weighted_f1s = []
@@ -265,20 +372,21 @@ class Evaluator:
         cat_impute_macro_f1 = np.mean(column_macro_f1s) if column_macro_f1s else 0.0
 
         # ---------------------------------------------------------
-        # Pillar 3: Imputation Quality - Temporal (时序序列重构)
+        # Pillar 3: Imputation Quality - Temporal (100% 完整保留)
         # ---------------------------------------------------------
         seq_mse = seq_mse_sum / seq_count if seq_count > 0 else 0.0
         seq_mae = seq_mae_sum / seq_count if seq_count > 0 else 0.0
         mean_dtw = np.mean(dtw_distances) if len(dtw_distances) > 0 else 0.0
 
-        # 返回数据包
+        # 返回数据包 (包含原有全部指标 + BDHD 纯新增)
         metrics_results = {
             "val_cka": cka_score,
             "val_cosine": cosine_sim,
             "val_l2": l2_dist,
-            "val_cka_h0": cka_h0,
-            "val_cosine_h0": cosine_h0,
-            "val_l2_h0": l2_h0,
+            "val_cka_h0": cka_h0,          # 🚀 100% 保留
+            "val_cosine_h0": cosine_h0,    # 🚀 100% 保留
+            "val_l2_h0": l2_h0,            # 🚀 100% 保留
+            "val_bdhd": bdhd_discrepancy,  # 🚀 纯新增 BDHD
             "val_nrmse": nrmse,
             "val_rmse": rmse,
             "val_mae": mae,
@@ -291,7 +399,7 @@ class Evaluator:
         }
 
         # ---------------------------------------------------------
-        # Pillar 2: Risk Decision Performance (风控决策与概率校准)
+        # Pillar 2: Risk Decision Performance (100% 完整保留)
         # ---------------------------------------------------------
         if len(all_risk_labels) > 0:
             probs = np.concatenate(all_risk_probs)
@@ -305,7 +413,6 @@ class Evaluator:
                 preds_binary = (probs >= 0.5).astype(int)
                 risk_macro_f1 = f1_score(labels, preds_binary, average='macro')
 
-                # 🚀 核心修改：计算专属于“违约少数派(Class 1)”的三个黄金风控决策指标！
                 risk_precision = precision_score(labels, preds_binary, pos_label=1)
                 risk_recall = recall_score(labels, preds_binary, pos_label=1)
                 risk_default_f1 = f1_score(labels, preds_binary, pos_label=1, average='binary')
@@ -314,7 +421,7 @@ class Evaluator:
         else:
             auroc, prauc, ks_stat, brier_score, risk_macro_f1, risk_precision, risk_recall, risk_default_f1 = 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
-        # 打印豪华的“全维度四维一体探测评估”大成绩单
+        # 打印豪华的大成绩单 (100% 原汁原味保留 + BDHD 纯新增)
         print(f"📊 [Pillar 1 - Latent State Fidelity]")
         print(f"   📌 Ours Alignment: h_restore (流恢复) vs. h1 (完备上限)")
         print(f"      - CKA Score (Topology):  {cka_score:.4f} (→ 1.0)")
@@ -331,16 +438,19 @@ class Evaluator:
         print(f"   - KS Statistic (风控排队能力): {ks_stat:.4f} (↑ 1.0)")
         print(f"   - Brier Score (概率校准误差): {brier_score:.4f} (↓ 0.0)")
         print(f"   - Risk Classification Macro F1:    {risk_macro_f1:.4f} (↑ 1.0)")
-        print(f"   - Default Precision (坏人精确率):  {risk_precision:.4f} (↑ 1.0)  <-- 🚀 新增")
-        print(f"   - Default Recall (坏人拦截召回率): {risk_recall:.4f} (↑ 1.0)   <-- 🚀 新增")
-        print(f"   - Default F1-Score (坏人 F1 评分):  {risk_default_f1:.4f} (↑ 1.0)  <-- 🚀 新增")
+        print(f"   - Default Precision (坏人精确率):  {risk_precision:.4f} (↑ 1.0)")
+        print(f"   - Default Recall (坏人拦截召回率): {risk_recall:.4f} (↑ 1.0)")
+        print(f"   - Default F1-Score (坏人 F1 评分):  {risk_default_f1:.4f} (↑ 1.0)")
 
-        print(f"📊 [Pillar 3 - Imputation Quality (Numerical Table)]")
+        print(f"📊 [🚀 Pillar 3 - Inter-Structure Dependency Preservation]")
+        print(f"   - BDHD Discrepancy (HSIC 非线性依赖差异): {bdhd_discrepancy:.4f} (↓ 0.0)  <-- 🚀 纯新增")
+
+        print(f"📊 [Pillar 4 - Physical Imputation Quality]")
         print(f"   - Normalized RMSE (NRMSE): {nrmse:.4f} (↓ 0.0)")
         print(f"   - Original RMSE:           {rmse:.4f} (↓ 0.0)")
         print(f"   - Mean Absolute Error (MAE): {mae:.4f} (↓ 0.0)")
 
-        print(f"📊 [Pillar 3 - Imputation Quality (Categorical Table)]")
+        print(f"📊 [Pillar 4 - Imputation Quality (Categorical Table)]")
         print(f"   - Classification Accuracy:  {cat_impute_acc:.4f} (↑ 1.0)")
         print(f"   - Weighted F1-Score:        {cat_impute_weighted_f1:.4f} (↑ 1.0)")
         print(f"   - Macro F1-Score:           {cat_impute_macro_f1:.4f} (↑ 1.0)")
@@ -351,22 +461,22 @@ class Evaluator:
             col_wf1 = column_weighted_f1s[col_idx] if col_idx < len(column_weighted_f1s) else 0.0
             print(f"       - {col_name}: Accuracy: {col_acc:.4f} | Weighted-F1: {col_wf1:.4f}")
 
-        print(f"📊 [Pillar 3 - Imputation Quality (Temporal Sequence)]")
+        print(f"📊 [Pillar 4 - Imputation Quality (Temporal Sequence)]")
         print(f"   - Sequence MSE:             {seq_mse:.4f} (↓ 0.0)")
         print(f"   - Sequence MAE:             {seq_mae:.4f} (↓ 0.0)")
         print(f"   - Dynamic Time Warping(DTW): {mean_dtw:.4f} (↓ 0.0)")
         print("=========================================================\n")
 
-        # 🚀 同步将这三个极重要的学术指标打包进字典返回，并剔除了 weighted f1 冗余
+        # 同步更新全量字典 (原汁原味全保留)
         metrics_results.update({
             "val_auroc": auroc,
             "val_prauc": prauc,
             "val_ks": ks_stat,
             "val_brier": brier_score,
             "val_risk_mf1": risk_macro_f1,
-            "val_risk_precision": risk_precision,  # 🚀
-            "val_risk_recall": risk_recall,  # 🚀
-            "val_risk_df1": risk_default_f1  # 🚀
+            "val_risk_precision": risk_precision,
+            "val_risk_recall": risk_recall,
+            "val_risk_df1": risk_default_f1
         })
 
         return metrics_results
