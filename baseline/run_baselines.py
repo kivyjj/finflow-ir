@@ -56,18 +56,40 @@ def _rbf_kernel(X, gamma=None):
 
 
 def compute_hsic(X, Y):
-    N = X.shape[0]
-    if N < 2:
+    """
+    Normalized HSIC (nHSIC / Kernel Alignment)
+    """
+    valid_cols_X = np.std(X, axis=0) > 1e-6
+    valid_cols_Y = np.std(Y, axis=0) > 1e-6
+
+    X_clean = X[:, valid_cols_X] if np.sum(valid_cols_X) > 0 else X
+    Y_clean = Y[:, valid_cols_Y] if np.sum(valid_cols_Y) > 0 else Y
+
+    N = X_clean.shape[0]
+    if N < 10:
         return 0.0
-    K = _rbf_kernel(X)
-    L = _rbf_kernel(Y)
+
+    def _rbf(mat):
+        X_sq = np.sum(mat ** 2, axis=1, keepdims=True)
+        D_sq = np.maximum(X_sq + X_sq.T - 2 * np.dot(mat, mat.T), 0.0)
+        med = np.median(D_sq)
+        gamma = 1.0 / (med + 1e-5) if med > 0 else 1.0
+        return np.exp(-gamma * D_sq)
+
+    K = _rbf(X_clean)
+    L = _rbf(Y_clean)
 
     H = np.eye(N) - (1.0 / N) * np.ones((N, N))
     K_c = np.dot(H, np.dot(K, H))
     L_c = np.dot(H, np.dot(L, H))
 
-    hsic_val = np.trace(np.dot(K_c, L_c)) / ((N - 1) ** 2 + 1e-8)
-    return max(0.0, float(hsic_val))
+    hsic_xy = np.trace(np.dot(K_c, L_c))
+    hsic_xx = np.trace(np.dot(K_c, K_c))
+    hsic_yy = np.trace(np.dot(L_c, L_c))
+
+    # 🚀 核心数学修复: 使用归一化 nHSIC
+    nhsic = hsic_xy / (np.sqrt(hsic_xx * hsic_yy) + 1e-8)
+    return max(0.0, float(nhsic))
 
 
 def compute_bdhd(real_num, real_cat, real_seq, res_num, res_cat, res_seq, cat_encoders, sample_size=2000):
