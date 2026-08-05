@@ -92,18 +92,35 @@ class Evaluator:
 
     @classmethod
     def compute_hsic(cls, X, Y):
-        N = X.shape[0]
-        if N < 2:
+        """
+        Normalized HSIC (nHSIC / Kernel Alignment)
+        归一化 Hilbert-Schmidt 独立性指标，彻底消除高维特征模长与缩放干扰
+        """
+        # 自动过滤全零/常数列
+        valid_cols_X = np.std(X, axis=0) > 1e-6
+        valid_cols_Y = np.std(Y, axis=0) > 1e-6
+
+        X_clean = X[:, valid_cols_X] if np.sum(valid_cols_X) > 0 else X
+        Y_clean = Y[:, valid_cols_Y] if np.sum(valid_cols_Y) > 0 else Y
+
+        N = X_clean.shape[0]
+        if N < 10:
             return 0.0
-        K = cls._rbf_kernel(X)
-        L = cls._rbf_kernel(Y)
+
+        K = cls._rbf_kernel(X_clean)
+        L = cls._rbf_kernel(Y_clean)
 
         H = np.eye(N) - (1.0 / N) * np.ones((N, N))
         K_c = np.dot(H, np.dot(K, H))
         L_c = np.dot(H, np.dot(L, H))
 
-        hsic_val = np.trace(np.dot(K_c, L_c)) / ((N - 1) ** 2 + 1e-8)
-        return max(0.0, float(hsic_val))
+        hsic_xy = np.trace(np.dot(K_c, L_c))
+        hsic_xx = np.trace(np.dot(K_c, K_c))
+        hsic_yy = np.trace(np.dot(L_c, L_c))
+
+        # 🚀 核心数学修复: 使用归一化 nHSIC
+        nhsic = hsic_xy / (np.sqrt(hsic_xx * hsic_yy) + 1e-8)
+        return max(0.0, float(nhsic))
 
     @classmethod
     def compute_bdhd(cls, real_num, real_cat, real_seq_stat, restored_num, restored_cat, restored_seq_stat,
