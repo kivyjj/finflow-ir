@@ -106,35 +106,52 @@ class Evaluator:
         return max(0.0, float(hsic_val))
 
     @classmethod
-    def compute_bdhd(cls, real_num, real_cat, real_seq_stat, restored_num, restored_cat, restored_seq_stat, sample_size=2000):
+    def compute_bdhd(cls, real_num, real_cat, real_seq_stat, restored_num, restored_cat, restored_seq_stat,
+                     sample_size=2000):
         try:
-            enc = OneHotEncoder(handle_unknown='ignore', sparse_output=False)
-            enc.fit(real_cat)
-            real_cat_onehot = enc.transform(real_cat)
-            restored_cat_onehot = enc.transform(restored_cat)
+            from sklearn.preprocessing import StandardScaler, OneHotEncoder
 
-            real_tab = np.hstack([real_num, real_cat_onehot])
-            restored_tab = np.hstack([restored_num, restored_cat_onehot])
-
-            N = min(sample_size, real_tab.shape[0], restored_tab.shape[0])
+            N_total = real_num.shape[0]
+            N = min(sample_size, N_total)
             if N < 10:
                 return 0.0
 
-            idx_real = np.random.choice(real_tab.shape[0], N, replace=False)
-            idx_res = np.random.choice(restored_tab.shape[0], N, replace=False)
+            # 🚀 修复核心 1: 必须使用【同第一组随机索引 idx_sample】对齐同一个客户！
+            idx_sample = np.random.choice(N_total, N, replace=False)
 
-            sample_real_tab, sample_real_seq = real_tab[idx_real], real_seq_stat[idx_real]
-            sample_res_tab, sample_res_seq = restored_tab[idx_res], restored_seq_stat[idx_res]
+            # 1. 对类别特征进行 One-Hot 编码
+            enc = OneHotEncoder(handle_unknown='ignore', sparse_output=False)
+            enc.fit(real_cat[idx_sample])
+            real_cat_oh = enc.transform(real_cat[idx_sample])
+            restored_cat_oh = enc.transform(restored_cat[idx_sample])
 
-            real_hsic = cls.compute_hsic(sample_real_tab, sample_real_seq)
-            restored_hsic = cls.compute_hsic(sample_res_tab, sample_res_seq)
+            real_tab = np.hstack([real_num[idx_sample], real_cat_oh])
+            restored_tab = np.hstack([restored_num[idx_sample], restored_cat_oh])
 
+            real_seq = real_seq_stat[idx_sample]
+            restored_seq = restored_seq_stat[idx_sample]
+
+            # 🚀 修复核心 2: 必须进行 StandardScaler 标准化，防止大数值特征破坏 RBF 欧氏距离！
+            scaler_tab = StandardScaler()
+            real_tab_scaled = scaler_tab.fit_transform(real_tab)
+            restored_tab_scaled = scaler_tab.transform(restored_tab)
+
+            scaler_seq = StandardScaler()
+            real_seq_scaled = scaler_seq.fit_transform(real_seq)
+            restored_seq_scaled = scaler_seq.transform(restored_seq)
+
+            # 2. 计算同组客户的跨结构非线性依赖强度 (HSIC)
+            real_hsic = cls.compute_hsic(real_tab_scaled, real_seq_scaled)
+            restored_hsic = cls.compute_hsic(restored_tab_scaled, restored_seq_scaled)
+
+            # 3. 计算归一化差异与强度惩罚
             diff = np.abs(real_hsic - restored_hsic) / (real_hsic + restored_hsic + 1e-8)
             ratio = restored_hsic / (real_hsic + 1e-8)
             strength_penalty = max(0.0, 0.5 - ratio)
 
             bdhd_score = diff + 0.5 * strength_penalty
             return float(bdhd_score)
+
         except Exception as e:
             print(f"⚠️ [BDHD 计算提示]: {str(e)}")
             return 0.0

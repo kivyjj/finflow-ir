@@ -42,7 +42,79 @@ def format_metric(val):
     return f"{val:.4f}"
 
 
-# 🚀 标准混合类型 MissForest (连续变量用 ExtraTreesRegressor，离散变量用 ExtraTreesClassifier)
+# ==========================================
+# 🚀 BDHD 非线性依赖评估计算引擎 (HSIC Kernel)
+# ==========================================
+def _rbf_kernel(X, gamma=None):
+    X_sq = np.sum(X ** 2, axis=1, keepdims=True)
+    D_sq = X_sq + X_sq.T - 2 * np.dot(X, X.T)
+    D_sq = np.maximum(D_sq, 0.0)
+    if gamma is None:
+        median_dist = np.median(D_sq)
+        gamma = 1.0 / (median_dist + 1e-8) if median_dist > 0 else 1.0
+    return np.exp(-gamma * D_sq)
+
+
+def compute_hsic(X, Y):
+    N = X.shape[0]
+    if N < 2:
+        return 0.0
+    K = _rbf_kernel(X)
+    L = _rbf_kernel(Y)
+
+    H = np.eye(N) - (1.0 / N) * np.ones((N, N))
+    K_c = np.dot(H, np.dot(K, H))
+    L_c = np.dot(H, np.dot(L, H))
+
+    hsic_val = np.trace(np.dot(K_c, L_c)) / ((N - 1) ** 2 + 1e-8)
+    return max(0.0, float(hsic_val))
+
+
+def compute_bdhd(real_num, real_cat, real_seq, res_num, res_cat, res_seq, cat_encoders, sample_size=2000):
+    try:
+        from sklearn.preprocessing import StandardScaler, OneHotEncoder
+
+        N_total = real_num.shape[0]
+        N = min(sample_size, N_total)
+        if N < 10:
+            return np.nan
+
+        # 🚀 修复核心 1: 必须使用同一组随机索引对齐同一个客户！
+        idx_sample = np.random.choice(N_total, N, replace=False)
+
+        enc = OneHotEncoder(handle_unknown='ignore', sparse_output=False)
+        enc.fit(real_cat[idx_sample])
+        real_cat_oh = enc.transform(real_cat[idx_sample])
+        res_cat_oh = enc.transform(res_cat[idx_sample])
+
+        real_tab = np.hstack([real_num[idx_sample], real_cat_oh])
+        res_tab = np.hstack([res_num[idx_sample], res_cat_oh])
+
+        real_s = real_seq[idx_sample]
+        res_s = res_seq[idx_sample]
+
+        # 🚀 修复核心 2: 特征标准化
+        scaler_tab = StandardScaler()
+        real_tab_scaled = scaler_tab.fit_transform(real_tab)
+        res_tab_scaled = scaler_tab.transform(res_tab)
+
+        scaler_seq = StandardScaler()
+        real_s_scaled = scaler_seq.fit_transform(real_s)
+        res_s_scaled = scaler_seq.transform(res_s)
+
+        real_hsic = compute_hsic(real_tab_scaled, real_s_scaled)
+        res_hsic = compute_hsic(res_tab_scaled, res_s_scaled)
+
+        diff = np.abs(real_hsic - res_hsic) / (real_hsic + res_hsic + 1e-8)
+        ratio = res_hsic / (real_hsic + 1e-8)
+        penalty = max(0.0, 0.5 - ratio)
+
+        return float(diff + 0.5 * penalty)
+    except Exception:
+        return np.nan
+
+
+# 标准混合类型 MissForest (连续变量用 ExtraTreesRegressor，离散变量用 ExtraTreesClassifier)
 class MixedMissForest:
     def __init__(self, num_dim, cat_dim, seq_dim, max_iter=5, n_estimators=10, random_state=42):
         self.num_dim = num_dim
@@ -98,7 +170,7 @@ class MixedMissForest:
         return X_imp
 
 
-# 构造完全对齐 FinFlow-IR 物理掩码协议的动态探针（过滤原始 Unknown，保障评估纯净度）
+# 构造完全对齐 FinFlow-IR 物理掩码协议的动态探针
 def generate_corrupted_matrix(X_num, X_cat, X_seq, mask_ratio_num, mask_ratio_cat, mask_ratio_seq, mask_ratio_modality, cat_encoders, seed=42):
     rng = np.random.RandomState(seed)
     N = X_num.shape[0]
@@ -114,8 +186,7 @@ def generate_corrupted_matrix(X_num, X_cat, X_seq, mask_ratio_num, mask_ratio_ca
     eval_mask_cat = np.zeros_like(X_cat_corr)
     eval_mask_seq = np.zeros_like(X_seq_corr)
 
-    # 1. Feature-level Masking (仅对原本非 Unknown/非 NaN 的真实有效观测值施加挖空)
-    # Numerical
+    # 1. Feature-level Masking
     for col_i in range(num_dim):
         valid_rows = np.where(~np.isnan(X_num_corr[:, col_i]))[0]
         if len(valid_rows) > 0:
@@ -124,7 +195,6 @@ def generate_corrupted_matrix(X_num, X_cat, X_seq, mask_ratio_num, mask_ratio_ca
             eval_mask_num[chosen, col_i] = 1.0
             X_num_corr[chosen, col_i] = np.nan
 
-    # Categorical (🚀 排除原始 Unknown，保证 Cat-F1 评估无偏)
     for col_i in range(cat_dim):
         col_name = config.cat_columns[col_i]
         unknown_idx = list(cat_encoders[col_name].classes_).index("Unknown") if "Unknown" in cat_encoders[col_name].classes_ else -1
@@ -135,7 +205,6 @@ def generate_corrupted_matrix(X_num, X_cat, X_seq, mask_ratio_num, mask_ratio_ca
             eval_mask_cat[chosen, col_i] = 1.0
             X_cat_corr[chosen, col_i] = np.nan
 
-    # Sequence Summary
     for col_i in range(seq_dim):
         valid_rows = np.where(~np.isnan(X_seq_corr[:, col_i]))[0]
         if len(valid_rows) > 0:
@@ -144,7 +213,7 @@ def generate_corrupted_matrix(X_num, X_cat, X_seq, mask_ratio_num, mask_ratio_ca
             eval_mask_seq[chosen, col_i] = 1.0
             X_seq_corr[chosen, col_i] = np.nan
 
-    # 2. Modality-level Masking (模态整体遮蔽，仅标记有效观测列)
+    # 2. Modality-level Masking
     for i in range(N):
         if rng.rand() < mask_ratio_modality:
             if rng.rand() < 0.5:
@@ -285,7 +354,7 @@ if __name__ == '__main__':
     eval_mask_num_val, eval_mask_cat_val, eval_mask_seq_val = masks_val
 
     # ==========================================
-    # 3. 辅助函数定义：数据类型转换与离散化修剪
+    # 3. 辅助函数定义
     # ==========================================
     def post_process_imputed_matrix(X_imp):
         """对连续填补模型输出的离散变量进行四舍五入与范围约束"""
@@ -328,7 +397,7 @@ if __name__ == '__main__':
         return X_tr_imp, X_val_imp
 
     # ==========================================
-    # 4. 统一评估引擎
+    # 4. 统一评估引擎 (🚀 包含 BDHD 计算)
     # ==========================================
     baselines_results = {}
 
@@ -346,7 +415,7 @@ if __name__ == '__main__':
             else:
                 nrmse = np.nan
 
-            # 2. Categorical Macro-F1 (精准剔除原始 Unknown)
+            # 2. Categorical Macro-F1
             col_f1s = []
             for col_i in range(cat_dim):
                 mask_i = (eval_mask_cat_val[:, col_i] == 1.0)
@@ -364,8 +433,19 @@ if __name__ == '__main__':
                 seq_nrmse = np.sqrt(seq_mse) / (np.std(val_seq_true) + 1e-8)
             else:
                 seq_nrmse = np.nan
+
+            # 🚀 4. BDHD Discrepancy (HSIC 非线性跨结构依赖度量)
+            val_num_imp = X_val_imputed[:, :num_dim]
+            val_cat_imp = X_val_imputed[:, num_dim:num_dim + cat_dim].astype(int)
+            val_seq_imp = X_val_imputed[:, num_dim + cat_dim:]
+
+            bdhd = compute_bdhd(
+                X_num_raw[val_idx], X_cat_raw[val_idx], X_seq_raw[val_idx],
+                val_num_imp, val_cat_imp, val_seq_imp,
+                cat_encoders, sample_size=2000
+            )
         else:
-            nrmse, cat_f1, seq_nrmse = np.nan, np.nan, np.nan
+            nrmse, cat_f1, seq_nrmse, bdhd = np.nan, np.nan, np.nan, np.nan
 
         # 分类模型训练与预测
         if model_type == "lr":
@@ -401,7 +481,7 @@ if __name__ == '__main__':
         baselines_results[name] = {
             "AUC": auc, "PRAUC": prauc, "KS": ks, "Brier": brier,
             "Precision": prec, "Recall": rec, "DF1": df1,
-            "NRMSE": nrmse, "Cat_F1": cat_f1, "Seq_NRMSE": seq_nrmse
+            "NRMSE": nrmse, "Cat_F1": cat_f1, "Seq_NRMSE": seq_nrmse, "BDHD": bdhd
         }
 
     # ==========================================
@@ -436,7 +516,7 @@ if __name__ == '__main__':
         "Precision": precision_score(y_val, preds_nat, pos_label=1),
         "Recall": recall_score(y_val, preds_nat, pos_label=1),
         "DF1": f1_score(y_val, preds_nat, pos_label=1, average='binary'),
-        "NRMSE": np.nan, "Cat_F1": np.nan, "Seq_NRMSE": np.nan
+        "NRMSE": np.nan, "Cat_F1": np.nan, "Seq_NRMSE": np.nan, "BDHD": np.nan
     }
 
     # ------------------------------------------
@@ -466,7 +546,7 @@ if __name__ == '__main__':
     evaluate_baseline("KNN + LightGBM", X_tr_knn, X_val_knn)
 
     # ------------------------------------------
-    # 🚀 Run Baseline 6: Mixed-Type MissForest + LightGBM (分类器/回归器双引擎)
+    # 🚀 Run Baseline 6: Mixed-Type MissForest + LightGBM
     # ------------------------------------------
     print("\n📌 6. 正在运行 SOTA Imputation: Mixed MissForest (Classifier/Regressor) + LightGBM...")
     mixed_mf = MixedMissForest(num_dim, cat_dim, seq_dim, max_iter=5, n_estimators=10, random_state=42)
@@ -495,16 +575,16 @@ if __name__ == '__main__':
         print(f"❌ [TabDDPM 运行失败]: {str(e)}")
 
     # ==========================================
-    # 👑 打印学术级汇总表格
+    # 👑 打印学术级汇总表格 (包含 BDHD 列)
     # ==========================================
-    print("\n" + "=" * 135)
+    print("\n" + "=" * 150)
     print("🏆 ====== FinFlow-IR Baseline Imputation-Decision Tournament Results ======")
-    print("=" * 135)
+    print("=" * 150)
     print(
         f"{'Model Name':<25} | {'AUROC':<7} | {'PR-AUC':<7} | {'KS':<6} | {'Brier':<6} | "
-        f"{'Default Prec':<12} | {'Default Rec':<11} | {'Default F1':<10} | {'NRMSE':<6} | {'Cat F1':<6} | {'Seq NRMSE':<9}"
+        f"{'Default Prec':<12} | {'Default Rec':<11} | {'Default F1':<10} | {'NRMSE':<6} | {'Cat F1':<6} | {'Seq NRMSE':<9} | {'BDHD':<6}"
     )
-    print("-" * 145)
+    print("-" * 162)
     for name, metrics in baselines_results.items():
         print(f"{name:<25} | "
               f"{format_metric(metrics['AUC'])}  | "
@@ -516,5 +596,6 @@ if __name__ == '__main__':
               f"{format_metric(metrics['DF1'])}   | "
               f"{format_metric(metrics['NRMSE'])} | "
               f"{format_metric(metrics['Cat_F1'])} | "
-              f"{format_metric(metrics['Seq_NRMSE'])}")
-    print("=" * 135 + "\n")
+              f"{format_metric(metrics['Seq_NRMSE'])} | "
+              f"{format_metric(metrics['BDHD'])}")
+    print("=" * 150 + "\n")
