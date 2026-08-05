@@ -1,482 +1,589 @@
-import torch
+import pandas as pd
 import numpy as np
-from sklearn.metrics import (
-    roc_auc_score,
-    average_precision_score,
-    f1_score,
-    accuracy_score,
-    brier_score_loss,
-    recall_score,
-    precision_score  # 🚀 新增：导入精确率评估函数
-)
-from sklearn.preprocessing import OneHotEncoder
-from sklearn.metrics.pairwise import linear_kernel
-from scipy.stats import ks_2samp
-from tslearn.metrics import dtw
+import torch
+import warnings
+from pathlib import Path
 from config import config
+from sklearn.metrics import (
+    roc_auc_score, average_precision_score, f1_score, accuracy_score,
+    brier_score_loss, precision_score, recall_score
+)
+from scipy.stats import ks_2samp
+import lightgbm as lgb
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import ExtraTreesRegressor, ExtraTreesClassifier
+from sklearn.experimental import enable_iterative_imputer
+from sklearn.impute import SimpleImputer, IterativeImputer, KNNImputer
+from sklearn.preprocessing import OneHotEncoder
+from sklearn.compose import ColumnTransformer
+
+warnings.filterwarnings('ignore')
 
 
-class Evaluator:
-    def __init__(self, system, device):
-        self.system = system
-        self.device = device
+def set_seed(seed=42):
+    import random
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed(seed)
 
-    @staticmethod
-    def compute_cka(X, Y):
-        """
-        Centered Kernel Alignment (CKA) - 高效 O(N^2) 双重去中心化版本
-        """
-        K = linear_kernel(X)
-        L = linear_kernel(Y)
 
-        mean_col_K = K.mean(axis=0, keepdims=True)
-        mean_row_K = K.mean(axis=1, keepdims=True)
-        mean_all_K = K.mean()
-        K_c = K - mean_col_K - mean_row_K + mean_all_K
+def compute_ks_stat(labels, probs):
+    prob_good = probs[labels == 0]
+    prob_bad = probs[labels == 1]
+    if len(prob_good) == 0 or len(prob_bad) == 0:
+        return 0.0
+    return ks_2samp(prob_good, prob_bad)[0]
 
-        mean_col_L = L.mean(axis=0, keepdims=True)
-        mean_row_L = L.mean(axis=1, keepdims=True)
-        mean_all_L = L.mean()
-        L_c = L - mean_col_L - mean_row_L + mean_all_L
 
-        hsic_xy = np.sum(K_c * L_c)
-        hsic_xx = np.sum(K_c * K_c)
-        hsic_yy = np.sum(L_c * L_c)
-        return hsic_xy / (np.sqrt(hsic_xx * hsic_yy) + 1e-8)
+def format_metric(val):
+    if val is None or np.isnan(val):
+        return "   -  "
+    return f"{val:.4f}"
 
-    @staticmethod
-    def compute_latent_metrics(X, Y):
-        """
-        计算隐空间的几何对齐指标：余弦相似度（方向）与 L2 距离（空间尺度）
-        """
-        norm_X = X / (np.linalg.norm(X, axis=-1, keepdims=True) + 1e-8)
-        norm_Y = Y / (np.linalg.norm(Y, axis=-1, keepdims=True) + 1e-8)
 
-        # 1. 余弦相似度 (Cosine Similarity)
-        cosine_sim = np.mean(np.sum(norm_X * norm_Y, axis=-1))
+# ==========================================
+# 🚀 BDHD 非线性依赖评估计算引擎 (HSIC Kernel)
+# ==========================================
+def _rbf_kernel(X, gamma=None):
+    X_sq = np.sum(X ** 2, axis=1, keepdims=True)
+    D_sq = X_sq + X_sq.T - 2 * np.dot(X, X.T)
+    D_sq = np.maximum(D_sq, 0.0)
+    if gamma is None:
+        median_dist = np.median(D_sq)
+        gamma = 1.0 / (median_dist + 1e-8) if median_dist > 0 else 1.0
+    return np.exp(-gamma * D_sq)
 
-        # 2. L2 距离 (L2 Distance)
-        l2_dist = np.mean(np.sqrt(np.sum((X - Y) ** 2, axis=-1)))
 
-        return cosine_sim, l2_dist
+def compute_hsic(X, Y):
+    N = X.shape[0]
+    if N < 2:
+        return 0.0
+    K = _rbf_kernel(X)
+    L = _rbf_kernel(Y)
 
-    @staticmethod
-    def compute_ks_stat(labels, probs):
-        """
-        计算金融风控标准的 KS 统计量
-        """
-        if len(np.unique(labels)) < 2:
-            return 0.0
+    H = np.eye(N) - (1.0 / N) * np.ones((N, N))
+    K_c = np.dot(H, np.dot(K, H))
+    L_c = np.dot(H, np.dot(L, H))
 
-        prob_good = probs[labels == 0]
-        prob_bad = probs[labels == 1]
+    hsic_val = np.trace(np.dot(K_c, L_c)) / ((N - 1) ** 2 + 1e-8)
+    return max(0.0, float(hsic_val))
 
-        if len(prob_good) == 0 or len(prob_bad) == 0:
-            return 0.0
 
-        ks_stat, _ = ks_2samp(prob_good, prob_bad)
-        return ks_stat
+def compute_bdhd(real_num, real_cat, real_seq, res_num, res_cat, res_seq, cat_encoders, sample_size=2000):
+    """
+    计算 Baseline 填补结果的 BDHD 非线性依赖差异度
+    """
+    try:
+        enc = OneHotEncoder(handle_unknown='ignore', sparse_output=False)
+        enc.fit(real_cat)
+        real_cat_oh = enc.transform(real_cat)
+        res_cat_oh = enc.transform(res_cat)
 
-    # =========================================================
-    # 🚀 纯新增：BDHD 非线性跨结构依赖计算引擎
-    # =========================================================
-    @staticmethod
-    def _rbf_kernel(X, gamma=None):
-        X_sq = np.sum(X ** 2, axis=1, keepdims=True)
-        D_sq = X_sq + X_sq.T - 2 * np.dot(X, X.T)
-        D_sq = np.maximum(D_sq, 0.0)
-        if gamma is None:
-            median_dist = np.median(D_sq)
-            gamma = 1.0 / (median_dist + 1e-8) if median_dist > 0 else 1.0
-        return np.exp(-gamma * D_sq)
+        real_tab = np.hstack([real_num, real_cat_oh])
+        res_tab = np.hstack([res_num, res_cat_oh])
 
-    @classmethod
-    def compute_hsic(cls, X, Y):
-        N = X.shape[0]
-        if N < 2:
-            return 0.0
-        K = cls._rbf_kernel(X)
-        L = cls._rbf_kernel(Y)
+        N = min(sample_size, real_tab.shape[0], res_tab.shape[0])
+        if N < 10:
+            return np.nan
 
-        H = np.eye(N) - (1.0 / N) * np.ones((N, N))
-        K_c = np.dot(H, np.dot(K, H))
-        L_c = np.dot(H, np.dot(L, H))
+        idx_real = np.random.choice(real_tab.shape[0], N, replace=False)
+        idx_res = np.random.choice(res_tab.shape[0], N, replace=False)
 
-        hsic_val = np.trace(np.dot(K_c, L_c)) / ((N - 1) ** 2 + 1e-8)
-        return max(0.0, float(hsic_val))
+        real_hsic = compute_hsic(real_tab[idx_real], real_seq[idx_real])
+        res_hsic = compute_hsic(res_tab[idx_res], res_seq[idx_res])
 
-    @classmethod
-    def compute_bdhd(cls, real_num, real_cat, real_seq_stat, restored_num, restored_cat, restored_seq_stat, sample_size=2000):
-        try:
-            enc = OneHotEncoder(handle_unknown='ignore', sparse_output=False)
-            enc.fit(real_cat)
-            real_cat_onehot = enc.transform(real_cat)
-            restored_cat_onehot = enc.transform(restored_cat)
+        diff = np.abs(real_hsic - res_hsic) / (real_hsic + res_hsic + 1e-8)
+        ratio = res_hsic / (real_hsic + 1e-8)
+        penalty = max(0.0, 0.5 - ratio)
 
-            real_tab = np.hstack([real_num, real_cat_onehot])
-            restored_tab = np.hstack([restored_num, restored_cat_onehot])
+        return float(diff + 0.5 * penalty)
+    except Exception:
+        return np.nan
 
-            N = min(sample_size, real_tab.shape[0], restored_tab.shape[0])
-            if N < 10:
-                return 0.0
 
-            idx_real = np.random.choice(real_tab.shape[0], N, replace=False)
-            idx_res = np.random.choice(restored_tab.shape[0], N, replace=False)
+# 标准混合类型 MissForest (连续变量用 ExtraTreesRegressor，离散变量用 ExtraTreesClassifier)
+class MixedMissForest:
+    def __init__(self, num_dim, cat_dim, seq_dim, max_iter=5, n_estimators=10, random_state=42):
+        self.num_dim = num_dim
+        self.cat_dim = cat_dim
+        self.seq_dim = seq_dim
+        self.max_iter = max_iter
+        self.n_estimators = n_estimators
+        self.random_state = random_state
 
-            sample_real_tab, sample_real_seq = real_tab[idx_real], real_seq_stat[idx_real]
-            sample_res_tab, sample_res_seq = restored_tab[idx_res], restored_seq_stat[idx_res]
+    def fit_transform(self, X_corrupted):
+        X_imp = X_corrupted.copy()
+        total_dim = X_imp.shape[1]
 
-            real_hsic = cls.compute_hsic(sample_real_tab, sample_real_seq)
-            restored_hsic = cls.compute_hsic(sample_res_tab, sample_res_seq)
+        # 1. 初始化简单填补 (均值 / 众数)
+        for col in range(total_dim):
+            nan_mask = np.isnan(X_imp[:, col])
+            if np.any(nan_mask):
+                if self.num_dim <= col < self.num_dim + self.cat_dim:
+                    observed_vals = X_imp[~nan_mask, col]
+                    vals, counts = np.unique(observed_vals, return_counts=True)
+                    mode_val = vals[np.argmax(counts)] if len(vals) > 0 else 0
+                    X_imp[nan_mask, col] = mode_val
+                else:
+                    X_imp[nan_mask, col] = np.nanmean(X_imp[:, col])
 
-            diff = np.abs(real_hsic - restored_hsic) / (real_hsic + restored_hsic + 1e-8)
-            ratio = restored_hsic / (real_hsic + 1e-8)
-            strength_penalty = max(0.0, 0.5 - ratio)
+        missing_masks = np.isnan(X_corrupted)
 
-            bdhd_score = diff + 0.5 * strength_penalty
-            return float(bdhd_score)
-        except Exception as e:
-            print(f"⚠️ [BDHD 计算提示]: {str(e)}")
-            return 0.0
+        # 2. 混合决策树交替迭代填补
+        for it in range(self.max_iter):
+            for col in range(total_dim):
+                missing_i = missing_masks[:, col]
+                if not np.any(missing_i):
+                    continue
+                observed_i = ~missing_i
 
-    @torch.no_grad()
-    def evaluate(self, val_loader):
-        """
-        执行四维一体大一统评估 (Comprehensive Four-Pillar Evaluation)
-        🚨 彻底净化：删除了所有历史冗余的 is_pretraining 逻辑，专注 1 阶段大一统
-        """
-        self.system.eval()
+                predictors = [c for c in range(total_dim) if c != col]
+                X_train = X_imp[observed_i][:, predictors]
+                y_train = X_imp[observed_i, col]
+                X_test = X_imp[missing_i][:, predictors]
 
-        # --- 容器初始化 (100% 保留原有) ---
-        all_h0, all_h1_gt, all_h_restore = [], [], []
-        all_risk_probs, all_risk_labels = [], []
+                is_cat = (self.num_dim <= col < self.num_dim + self.cat_dim)
+                if is_cat:
+                    clf = ExtraTreesClassifier(n_estimators=self.n_estimators, random_state=self.random_state, n_jobs=-1)
+                    clf.fit(X_train, y_train.astype(int))
+                    preds = clf.predict(X_test)
+                else:
+                    reg = ExtraTreesRegressor(n_estimators=self.n_estimators, random_state=self.random_state, n_jobs=-1)
+                    reg.fit(X_train, y_train)
+                    preds = reg.predict(X_test)
 
-        # 🚀 纯新增：BDHD 全量物理属性与时序统计量收集容器
-        all_gt_num, all_gt_cat, all_gt_seq_stat = [], [], []
-        all_res_num, all_res_cat, all_res_seq_stat = [], [], []
+                X_imp[missing_i, col] = preds
 
-        # 类别型插补隔离容器
-        num_cat_cols = len(self.system.decoder.static_cat_heads)
-        col_cat_preds = [[] for _ in range(num_cat_cols)]
-        col_cat_labels = [[] for _ in range(num_cat_cols)]
+        return X_imp
 
-        # 数值型重构容器
-        num_mse_sum, num_mae_sum, num_count = 0.0, 0.0, 0.0
-        all_gt_num_eval = []  # 收集被评估的数值真值，用于精密计算 NRMSE
 
-        # 时序重构容器
-        seq_mse_sum, seq_mae_sum, seq_count = 0.0, 0.0, 0.0
-        dtw_distances = []
+# 构造完全对齐 FinFlow-IR 物理掩码协议的动态探针
+def generate_corrupted_matrix(X_num, X_cat, X_seq, mask_ratio_num, mask_ratio_cat, mask_ratio_seq, mask_ratio_modality, cat_encoders, seed=42):
+    rng = np.random.RandomState(seed)
+    N = X_num.shape[0]
+    num_dim = X_num.shape[1]
+    cat_dim = X_cat.shape[1]
+    seq_dim = X_seq.shape[1]
 
-        print("\n=== 🚀 正在执行四维一体大一统评估 (Comprehensive Probing Evaluation) ===")
+    X_num_corr = X_num.copy().astype(float)
+    X_cat_corr = X_cat.copy().astype(float)
+    X_seq_corr = X_seq.copy().astype(float)
 
-        for batch_dict in val_loader:
-            gt_num = batch_dict["gt_table_num"].to(self.device).float()
-            gt_cat = batch_dict["gt_table_cat"].to(self.device)
-            gt_seq = batch_dict["gt_sequence"].to(self.device).float()
+    eval_mask_num = np.zeros_like(X_num_corr)
+    eval_mask_cat = np.zeros_like(X_cat_corr)
+    eval_mask_seq = np.zeros_like(X_seq_corr)
 
-            seq_padding_mask = batch_dict.get("seq_padding_mask", None)
-            if seq_padding_mask is not None:
-                seq_padding_mask = seq_padding_mask.to(self.device).float()
+    # 1. Feature-level Masking
+    for col_i in range(num_dim):
+        valid_rows = np.where(~np.isnan(X_num_corr[:, col_i]))[0]
+        if len(valid_rows) > 0:
+            drop_count = int(mask_ratio_num * len(valid_rows))
+            chosen = rng.choice(valid_rows, drop_count, replace=False)
+            eval_mask_num[chosen, col_i] = 1.0
+            X_num_corr[chosen, col_i] = np.nan
 
-            mask_tab_num = batch_dict["mask_tab_num"].to(self.device)
-            mask_tab_cat = batch_dict["mask_tab_cat"].to(self.device)
-            mask_seq_feat = batch_dict["mask_seq_feat"].to(self.device)
+    for col_i in range(cat_dim):
+        col_name = config.cat_columns[col_i]
+        unknown_idx = list(cat_encoders[col_name].classes_).index("Unknown") if "Unknown" in cat_encoders[col_name].classes_ else -1
+        valid_rows = np.where(X_cat_corr[:, col_i] != unknown_idx)[0]
+        if len(valid_rows) > 0:
+            drop_count = int(mask_ratio_cat * len(valid_rows))
+            chosen = rng.choice(valid_rows, drop_count, replace=False)
+            eval_mask_cat[chosen, col_i] = 1.0
+            X_cat_corr[chosen, col_i] = np.nan
 
-            B = gt_num.shape[0]
+    for col_i in range(seq_dim):
+        valid_rows = np.where(~np.isnan(X_seq_corr[:, col_i]))[0]
+        if len(valid_rows) > 0:
+            drop_count = int(mask_ratio_seq * len(valid_rows))
+            chosen = rng.choice(valid_rows, drop_count, replace=False)
+            eval_mask_seq[chosen, col_i] = 1.0
+            X_seq_corr[chosen, col_i] = np.nan
 
-            # 1. Teacher: 提取完美的 Ground Truth 潜状态 h1_gt
-            ones_num = torch.ones_like(mask_tab_num)
-            ones_cat = torch.ones_like(mask_tab_cat)
-            ones_seq = torch.ones_like(mask_seq_feat)
-            ones_mod = torch.ones((B, 1), device=self.device)
+    # 2. Modality-level Masking
+    for i in range(N):
+        if rng.rand() < mask_ratio_modality:
+            if rng.rand() < 0.5:
+                eval_mask_num[i, :] = (~np.isnan(X_num[i, :])).astype(float)
+                for col_i in range(cat_dim):
+                    col_name = config.cat_columns[col_i]
+                    unknown_idx = list(cat_encoders[col_name].classes_).index("Unknown") if "Unknown" in cat_encoders[col_name].classes_ else -1
+                    if X_cat[i, col_i] != unknown_idx:
+                        eval_mask_cat[i, col_i] = 1.0
 
-            h1_gt, _, _ = self.system.encoder(
-                gt_num, gt_cat, gt_seq, seq_padding_mask,
-                ones_num, ones_cat, ones_seq, ones_mod, ones_mod
+                X_num_corr[i, :] = np.nan
+                X_cat_corr[i, :] = np.nan
+            else:
+                eval_mask_seq[i, :] = (~np.isnan(X_seq[i, :])).astype(float)
+                X_seq_corr[i, :] = np.nan
+
+    X_hybrid_corrupted = np.hstack([X_num_corr, X_cat_corr, X_seq_corr])
+    masks = (eval_mask_num, eval_mask_cat, eval_mask_seq)
+
+    return X_hybrid_corrupted, masks
+
+
+if __name__ == '__main__':
+    set_seed(42)
+
+    print("=" * 120)
+    print("🚀 启动 FinFlow-IR 下游对比实验基线大阅兵 (Symmetric Imputation-Decision Tournament)")
+    print(f"   [配置参数对齐] Feature Mask Ratio: {config.mask_ratio:.2f} | Modality Drop Ratio: {config.mask_ratio_modality:.2f}")
+    print("=" * 120)
+
+    project_root = Path(__file__).resolve().parent.parent
+    abs_path_table = project_root / config.data_path_table.lstrip("./")
+    abs_path_seq = project_root / config.data_path_seq.lstrip("./")
+
+    print(f">> 正在读取静态表格数据: {abs_path_table}")
+    data_df_table = pd.read_csv(abs_path_table)
+
+    print(f">> 正在读取动态时序数据: {abs_path_seq}")
+    data_df_seq = pd.read_csv(abs_path_seq)
+
+    target_col = config.target_col
+
+    # ========================================================
+    # 1. 预处理器进行特征对齐与标准化
+    # ========================================================
+    print(">> 正在调用主模型预处理器进行一键特征对齐与标准化...")
+    from finflow_ir.data_preprocess.hybriddata_preprocessor import HybridDataPreprocessor
+
+    preprocessor = HybridDataPreprocessor()
+
+    (table_numerical, table_categorical, seq_features, seq_padding_masks,
+     modality_mask_tab, modality_mask_seq, tab_num_mask, tab_cat_mask, seq_missing_masks,
+     cat_cardinalities, cat_encoders, num_scalers, seq_scalers) = preprocessor.fit_transform(
+        data_df_table, data_df_seq,
+        id_col=config.id_col, seq_col=config.seq_col, seq_columns=config.seq_columns
+    )
+
+    table_ids = set(data_df_table[config.id_col].unique())
+    seq_ids = set(data_df_seq[config.id_col].unique())
+    all_ids = sorted(list(table_ids | seq_ids))
+    skeleton_table = pd.DataFrame({config.id_col: all_ids})
+    df_table_aligned = pd.merge(skeleton_table, data_df_table, on=config.id_col, how='left')
+    raw_status_aligned = df_table_aligned[target_col].fillna(1).astype(int).values
+
+    raw_unique = np.unique(raw_status_aligned)
+    if set(raw_unique).issubset({0, 1}):
+        risk_labels = raw_status_aligned
+    else:
+        risk_labels = np.where(raw_status_aligned > 1, 1, 0)
+    dataset_size = len(risk_labels)
+
+    # 划分训练集与验证集 (80/20)
+    high_quality_indices = np.where((modality_mask_seq.squeeze(-1) == 1.0) & (modality_mask_tab.squeeze(-1) == 1.0))[0].tolist()
+    val_size = int(0.2 * dataset_size)
+    if len(high_quality_indices) > val_size:
+        val_idx = np.random.choice(high_quality_indices, val_size, replace=False).tolist()
+        train_idx = list(set(range(dataset_size)) - set(val_idx))
+    else:
+        indices = torch.randperm(dataset_size).tolist()
+        val_idx, train_idx = indices[:val_size], indices[val_size:]
+
+    # 提取表格特征与类别编码
+    df_table_num = df_table_aligned[config.num_columns]
+    df_table_cat = df_table_aligned[config.cat_columns]
+
+    cat_encoders = {}
+    df_table_cat_encoded = df_table_cat.copy()
+    for col in config.cat_columns:
+        df_table_cat_encoded[col] = df_table_cat_encoded[col].fillna("Unknown").astype(str)
+        from sklearn.preprocessing import LabelEncoder
+        le = LabelEncoder()
+        df_table_cat_encoded[col] = le.fit_transform(df_table_cat_encoded[col])
+        cat_encoders[col] = le
+
+    X_num_raw = df_table_num.values
+    X_cat_raw = df_table_cat_encoded.values
+
+    # 时序特征聚合为 2D 统计表征 [Mean, Std]
+    mask_expanded = np.expand_dims(seq_padding_masks, axis=-1)
+    valid_seq_features = seq_features * mask_expanded
+    seq_mean = np.sum(valid_seq_features, axis=1) / np.sum(mask_expanded, axis=1).clip(min=1)
+    seq_std = np.sqrt(
+        np.sum((valid_seq_features - np.expand_dims(seq_mean, axis=1)) ** 2 * mask_expanded, axis=1) / np.sum(
+            mask_expanded, axis=1).clip(min=1))
+    X_seq_raw = np.hstack([seq_mean, seq_std])
+
+    num_dim = X_num_raw.shape[1]
+    cat_dim = X_cat_raw.shape[1]
+    seq_dim = X_seq_raw.shape[1]
+
+    y_train = risk_labels[train_idx]
+    y_val = risk_labels[val_idx]
+
+    cat_indices = list(range(num_dim, num_dim + cat_dim))
+
+    # ========================================================
+    # 2. 对训练集和验证集使用固定 seed 构建幂等遮蔽掩码
+    # ========================================================
+    print(">> 正在对 Training 和 Validation 集中统一构建物理遮蔽探针 (固定 Seed 保障可复现)...")
+
+    mask_ratio_num = getattr(config, 'mask_ratio_tab_num', config.mask_ratio)
+    mask_ratio_cat = getattr(config, 'mask_ratio_tab_cat', config.mask_ratio)
+    mask_ratio_seq = getattr(config, 'mask_ratio_seq_feat', config.mask_ratio)
+    mask_ratio_modality = getattr(config, 'mask_ratio_modality', config.mask_ratio_modality)
+
+    X_train_hybrid_corrupted, masks_train = generate_corrupted_matrix(
+        X_num_raw[train_idx], X_cat_raw[train_idx], X_seq_raw[train_idx],
+        mask_ratio_num, mask_ratio_cat, mask_ratio_seq, mask_ratio_modality,
+        cat_encoders, seed=42
+    )
+
+    X_val_hybrid_corrupted, masks_val = generate_corrupted_matrix(
+        X_num_raw[val_idx], X_cat_raw[val_idx], X_seq_raw[val_idx],
+        mask_ratio_num, mask_ratio_cat, mask_ratio_seq, mask_ratio_modality,
+        cat_encoders, seed=2024
+    )
+
+    eval_mask_num_val, eval_mask_cat_val, eval_mask_seq_val = masks_val
+
+    # ==========================================
+    # 3. 辅助函数定义
+    # ==========================================
+    def post_process_imputed_matrix(X_imp):
+        """对连续填补模型输出的离散变量进行四舍五入与范围约束"""
+        X_res = X_imp.copy()
+        X_cat_part = np.round(X_res[:, num_dim:num_dim + cat_dim])
+        for col_i in range(cat_dim):
+            col_name = config.cat_columns[col_i]
+            max_idx = len(cat_encoders[col_name].classes_) - 1
+            X_cat_part[:, col_i] = np.clip(X_cat_part[:, col_i], 0, max_idx)
+        X_res[:, num_dim:num_dim + cat_dim] = X_cat_part
+        return X_res
+
+    def to_lgb_dataframe(X_imp):
+        """转换为带有显式 category dtype 的 pandas.DataFrame"""
+        cols = [f"num_{i}" for i in range(num_dim)] + \
+               [f"cat_{i}" for i in range(cat_dim)] + \
+               [f"seq_{i}" for i in range(seq_dim)]
+        df = pd.DataFrame(X_imp, columns=cols)
+        for i in range(cat_dim):
+            cat_col = f"cat_{i}"
+            df[cat_col] = df[cat_col].fillna(-1).astype(int).astype('category')
+        return df
+
+    num_imputer_simple = SimpleImputer(strategy='mean')
+    cat_imputer_simple = SimpleImputer(strategy='most_frequent')
+    seq_imputer_simple = SimpleImputer(strategy='mean')
+
+    def run_triple_simple_imputation(X_train_corr, X_val_corr):
+        """拆分的三路 SimpleImputer：数值/时序取均值，类别取众数"""
+        X_tr_n = num_imputer_simple.fit_transform(X_train_corr[:, :num_dim])
+        X_tr_c = cat_imputer_simple.fit_transform(X_train_corr[:, num_dim:num_dim + cat_dim])
+        X_tr_s = seq_imputer_simple.fit_transform(X_train_corr[:, num_dim + cat_dim:])
+        X_tr_imp = np.hstack([X_tr_n, X_tr_c, X_tr_s])
+
+        X_val_n = num_imputer_simple.transform(X_val_corr[:, :num_dim])
+        X_val_c = cat_imputer_simple.transform(X_val_corr[:, num_dim:num_dim + cat_dim])
+        X_val_s = seq_imputer_simple.transform(X_val_corr[:, num_dim + cat_dim:])
+        X_val_imp = np.hstack([X_val_n, X_val_c, X_val_s])
+
+        return X_tr_imp, X_val_imp
+
+    # ==========================================
+    # 4. 统一评估引擎 (🚀 包含 BDHD 计算)
+    # ==========================================
+    baselines_results = {}
+
+    def evaluate_baseline(name, X_tr_imputed, X_val_imputed, model_type="lgb", is_imputed=True):
+        X_tr_imputed = post_process_imputed_matrix(X_tr_imputed)
+        X_val_imputed = post_process_imputed_matrix(X_val_imputed)
+
+        if is_imputed:
+            # 1. Numerical NRMSE
+            val_num_true = X_num_raw[val_idx][eval_mask_num_val == 1.0]
+            val_num_pred = X_val_imputed[:, :num_dim][eval_mask_num_val == 1.0]
+            if len(val_num_true) > 0:
+                num_mse = np.mean((val_num_pred - val_num_true) ** 2)
+                nrmse = np.sqrt(num_mse) / (np.std(val_num_true) + 1e-8)
+            else:
+                nrmse = np.nan
+
+            # 2. Categorical Macro-F1
+            col_f1s = []
+            for col_i in range(cat_dim):
+                mask_i = (eval_mask_cat_val[:, col_i] == 1.0)
+                if np.sum(mask_i) > 0:
+                    y_true = X_cat_raw[val_idx, col_i][mask_i]
+                    y_pred = X_val_imputed[:, num_dim:num_dim + cat_dim][:, col_i][mask_i].astype(int)
+                    col_f1s.append(f1_score(y_true, y_pred, average='macro'))
+            cat_f1 = np.mean(col_f1s) if col_f1s else np.nan
+
+            # 3. Sequence Summary NRMSE
+            val_seq_true = X_seq_raw[val_idx][eval_mask_seq_val == 1.0]
+            val_seq_pred = X_val_imputed[:, num_dim + cat_dim:][eval_mask_seq_val == 1.0]
+            if len(val_seq_true) > 0:
+                seq_mse = np.mean((val_seq_pred - val_seq_true) ** 2)
+                seq_nrmse = np.sqrt(seq_mse) / (np.std(val_seq_true) + 1e-8)
+            else:
+                seq_nrmse = np.nan
+
+            # 🚀 4. BDHD Discrepancy (HSIC 非线性跨结构依赖度量)
+            val_num_imp = X_val_imputed[:, :num_dim]
+            val_cat_imp = X_val_imputed[:, num_dim:num_dim + cat_dim].astype(int)
+            val_seq_imp = X_val_imputed[:, num_dim + cat_dim:]
+
+            bdhd = compute_bdhd(
+                X_num_raw[val_idx], X_cat_raw[val_idx], X_seq_raw[val_idx],
+                val_num_imp, val_cat_imp, val_seq_imp,
+                cat_encoders, sample_size=2000
             )
-
-            # 2. Student: 执行残缺推断与复原
-            risk_probs, out_num, out_cat_logits, out_seq, h_restore, h0 = self.system(batch_dict, mode='predict_and_impute')
-
-            # 收集 CKA 与几何对齐评估数据 (100% 保留)
-            all_h0.append(h0.cpu().numpy())
-            all_h1_gt.append(h1_gt.cpu().numpy())
-            all_h_restore.append(h_restore.cpu().numpy())
-
-            # 收集分类数据 (100% 保留)
-            if 'risk_label' in batch_dict:
-                all_risk_probs.append(risk_probs.cpu().numpy())
-                all_risk_labels.append(batch_dict['risk_label'].cpu().numpy())
-
-            # 🚀 纯新增：收集用于 BDHD 计算的全量物理属性与时序统计量
-            all_gt_num.append(gt_num.cpu().numpy())
-            all_gt_cat.append(gt_cat.cpu().numpy())
-
-            out_cat_preds_batch = np.column_stack([
-                torch.argmax(logits, dim=-1).cpu().numpy() for logits in out_cat_logits
-            ])
-            all_res_num.append(out_num.cpu().numpy())
-            all_res_cat.append(out_cat_preds_batch)
-
-            if seq_padding_mask is not None:
-                mask_exp = seq_padding_mask.unsqueeze(-1)
-                gt_seq_mean = (gt_seq * mask_exp).sum(dim=1) / mask_exp.sum(dim=1).clamp(min=1)
-                out_seq_mean = (out_seq * mask_exp).sum(dim=1) / mask_exp.sum(dim=1).clamp(min=1)
-            else:
-                gt_seq_mean = gt_seq.mean(dim=1)
-                out_seq_mean = out_seq.mean(dim=1)
-
-            gt_seq_std = gt_seq.std(dim=1)
-            out_seq_std = out_seq.std(dim=1)
-
-            all_gt_seq_stat.append(np.hstack([gt_seq_mean.cpu().numpy(), gt_seq_std.cpu().numpy()]))
-            all_res_seq_stat.append(np.hstack([out_seq_mean.cpu().numpy(), out_seq_std.cpu().numpy()]))
-
-            # 3. 收集数值型插补误差 (100% 保留)
-            if "eval_mask_t_num" in batch_dict:
-                eval_mask_num = batch_dict["eval_mask_t_num"].to(self.device)
-            else:
-                eval_mask_num = (mask_tab_num == 0.0).float()
-
-            if eval_mask_num.sum() > 0:
-                sq_err = ((out_num - gt_num) ** 2) * eval_mask_num
-                abs_err = torch.abs(out_num - gt_num) * eval_mask_num
-
-                num_mse_sum += sq_err.sum().item()
-                num_mae_sum += abs_err.sum().item()
-                num_count += eval_mask_num.sum().item()
-
-                # 收集用于计算真值标准差的物理格点
-                all_gt_num_eval.append(gt_num[eval_mask_num == 1.0].cpu().numpy())
-
-            # 统计类别型插补误差 (严格实施列隔离收集) (100% 保留)
-            if "eval_mask_t_cat" in batch_dict:
-                eval_mask_cat = batch_dict["eval_mask_t_cat"].to(self.device)
-            else:
-                eval_mask_cat = (mask_tab_cat == 0.0).float()
-
-            for i in range(len(out_cat_logits)):
-                mask_i = (eval_mask_cat[:, i] == 1.0)
-                if mask_i.sum() > 0:
-                    preds = torch.argmax(out_cat_logits[i], dim=-1)[mask_i]
-                    labels = gt_cat[:, i][mask_i]
-                    col_cat_preds[i].extend(preds.cpu().numpy())
-                    col_cat_labels[i].extend(labels.cpu().numpy())
-
-            # 统计时序插补误差 (100% 保留)
-            if "eval_mask_s_feat" in batch_dict:
-                eval_mask_s = batch_dict["eval_mask_s_feat"].to(self.device)
-            else:
-                eval_mask_s = (mask_seq_feat == 0.0).float()
-
-            # 对时序增加 Padding Mask
-            if seq_padding_mask is not None:
-                eval_mask_s = eval_mask_s * seq_padding_mask.unsqueeze(-1)
-
-            if eval_mask_s.sum() > 0:
-                seq_se = ((out_seq - gt_seq) ** 2) * eval_mask_s
-                seq_ae = torch.abs(out_seq - gt_seq) * eval_mask_s
-
-                seq_mse_sum += seq_se.sum().item()
-                seq_mae_sum += seq_ae.sum().item()
-                seq_count += eval_mask_s.sum().item()
-
-            # 统计时序 DTW 距离 (100% 保留)
-            valid_missing_time_steps = (eval_mask_s.sum(dim=-1) > 0).float() if seq_padding_mask is None else (
-                                                                                                                      eval_mask_s.sum(
-                                                                                                                          dim=-1) > 0).float() * seq_padding_mask
-            calc_idx = torch.where(valid_missing_time_steps.sum(dim=1) > 0)[0]
-            if len(calc_idx) > 10:
-                calc_idx = calc_idx[torch.randperm(len(calc_idx))[:10]]
-
-            for i in calc_idx:
-                valid_len = int(seq_padding_mask[i].sum().item()) if seq_padding_mask is not None else \
-                    out_seq.shape[1]
-                s_true = gt_seq[i, :valid_len, :].cpu().numpy()
-                s_pred = out_seq[i, :valid_len, :].cpu().numpy()
-                s_true_clean = np.nan_to_num(s_true, nan=0.0, posinf=1e6, neginf=-1e6)
-                s_pred_clean = np.nan_to_num(s_pred, nan=0.0, posinf=1e6, neginf=-1e6)
-                dist = dtw(s_true_clean, s_pred_clean)
-                dtw_distances.append(dist)
-
-        # =========================================================
-        # 👑 四维指标精密结算 (原汁原味全保留)
-        # =========================================================
-        h0_np = np.vstack(all_h0)
-        h1_gt_np = np.vstack(all_h1_gt)
-        h_restore_np = np.vstack(all_h_restore)
-
-        # ---------------------------------------------------------
-        # Pillar 1: Latent State Fidelity (隐空间几何保真度 - 100% 完整保留)
-        # ---------------------------------------------------------
-        sample_size = min(5000, h1_gt_np.shape[0])
-        idx = np.random.choice(h1_gt_np.shape[0], sample_size, replace=False)
-
-        # 🚀 对照组一：流恢复状态 h_restore vs. 完备参考状态 h1 (Ours)
-        cka_score = self.compute_cka(h1_gt_np[idx], h_restore_np[idx])
-        cosine_sim, l2_dist = self.compute_latent_metrics(h1_gt_np[idx], h_restore_np[idx])
-
-        # 🚀 对照组二：残缺原状态 h0 vs. 完备参考状态 h1 (Base Missingness) (原汁原味全保留)
-        cka_h0 = self.compute_cka(h1_gt_np[idx], h0_np[idx])
-        cosine_h0, l2_h0 = self.compute_latent_metrics(h1_gt_np[idx], h0_np[idx])
-
-        # ---------------------------------------------------------
-        # 🚀 纯新增：BDHD 依赖保持度精算
-        # ---------------------------------------------------------
-        gt_num_full = np.vstack(all_gt_num)
-        gt_cat_full = np.vstack(all_gt_cat)
-        gt_seq_stat_full = np.vstack(all_gt_seq_stat)
-
-        res_num_full = np.vstack(all_res_num)
-        res_cat_full = np.vstack(all_res_cat)
-        res_seq_stat_full = np.vstack(all_res_seq_stat)
-
-        bdhd_discrepancy = self.compute_bdhd(
-            gt_num_full, gt_cat_full, gt_seq_stat_full,
-            res_num_full, res_cat_full, res_seq_stat_full,
-            sample_size=2000
-        )
-
-        # ---------------------------------------------------------
-        # Pillar 3: Imputation Quality - Numerical (100% 完整保留)
-        # ---------------------------------------------------------
-        rmse = np.sqrt(num_mse_sum / num_count) if num_count > 0 else 0.0
-        mae = num_mae_sum / num_count if num_count > 0 else 0.0
-
-        if len(all_gt_num_eval) > 0:
-            gt_num_eval_flat = np.concatenate(all_gt_num_eval)
-            std_gt_num = np.std(gt_num_eval_flat) if len(gt_num_eval_flat) > 0 else 1.0
         else:
-            std_gt_num = 1.0
-        nrmse = rmse / (std_gt_num + 1e-8)
+            nrmse, cat_f1, seq_nrmse, bdhd = np.nan, np.nan, np.nan, np.nan
 
-        # ---------------------------------------------------------
-        # Pillar 3: Imputation Quality - Categorical (100% 完整保留)
-        # ---------------------------------------------------------
-        column_accuracies = []
-        column_weighted_f1s = []
-        column_macro_f1s = []
+        # 分类模型训练与预测
+        if model_type == "lr":
+            ct = ColumnTransformer(
+                transformers=[('cat', OneHotEncoder(handle_unknown='ignore'), cat_indices)],
+                remainder='passthrough'
+            )
+            X_tr_encoded = ct.fit_transform(X_tr_imputed)
+            X_val_encoded = ct.transform(X_val_imputed)
 
-        for col_idx in range(num_cat_cols):
-            if len(col_cat_labels[col_idx]) > 0:
-                y_true = col_cat_labels[col_idx]
-                y_pred = col_cat_preds[col_idx]
+            clf = LogisticRegression(max_iter=1000, random_state=42)
+            clf.fit(X_tr_encoded, y_train)
+            probs = clf.predict_proba(X_val_encoded)[:, 1]
+        else:
+            df_tr = to_lgb_dataframe(X_tr_imputed)
+            df_val = to_lgb_dataframe(X_val_imputed)
 
-                column_accuracies.append(accuracy_score(y_true, y_pred))
-                column_weighted_f1s.append(f1_score(y_true, y_pred, average='weighted'))
-                column_macro_f1s.append(f1_score(y_true, y_pred, average='macro'))
+            clf = lgb.LGBMClassifier(n_estimators=100, learning_rate=0.05, max_depth=5, n_jobs=1, random_state=42, verbose=-1)
+            clf.fit(df_tr, y_train)
+            probs = clf.predict_proba(df_val)[:, 1]
 
-        cat_impute_acc = np.mean(column_accuracies) if column_accuracies else 0.0
-        cat_impute_weighted_f1 = np.mean(column_weighted_f1s) if column_weighted_f1s else 0.0
-        cat_impute_macro_f1 = np.mean(column_macro_f1s) if column_macro_f1s else 0.0
+        preds_binary = (probs >= 0.5).astype(int)
 
-        # ---------------------------------------------------------
-        # Pillar 3: Imputation Quality - Temporal (100% 完整保留)
-        # ---------------------------------------------------------
-        seq_mse = seq_mse_sum / seq_count if seq_count > 0 else 0.0
-        seq_mae = seq_mae_sum / seq_count if seq_count > 0 else 0.0
-        mean_dtw = np.mean(dtw_distances) if len(dtw_distances) > 0 else 0.0
+        auc = roc_auc_score(y_val, probs)
+        prauc = average_precision_score(y_val, probs, pos_label=1)
+        ks = compute_ks_stat(y_val, probs)
+        brier = brier_score_loss(y_val, probs)
 
-        # 返回数据包 (包含原有全部指标 + BDHD 纯新增)
-        metrics_results = {
-            "val_cka": cka_score,
-            "val_cosine": cosine_sim,
-            "val_l2": l2_dist,
-            "val_cka_h0": cka_h0,          # 🚀 100% 保留
-            "val_cosine_h0": cosine_h0,    # 🚀 100% 保留
-            "val_l2_h0": l2_h0,            # 🚀 100% 保留
-            "val_bdhd": bdhd_discrepancy,  # 🚀 纯新增 BDHD
-            "val_nrmse": nrmse,
-            "val_rmse": rmse,
-            "val_mae": mae,
-            "val_cat_acc": cat_impute_acc,
-            "val_cat_wf1": cat_impute_weighted_f1,
-            "val_cat_mf1": cat_impute_macro_f1,
-            "val_seq_mse": seq_mse,
-            "val_seq_mae": seq_mae,
-            "val_seq_dtw": mean_dtw
+        prec = precision_score(y_val, preds_binary, pos_label=1)
+        rec = recall_score(y_val, preds_binary, pos_label=1)
+        df1 = f1_score(y_val, preds_binary, pos_label=1, average='binary')
+
+        baselines_results[name] = {
+            "AUC": auc, "PRAUC": prauc, "KS": ks, "Brier": brier,
+            "Precision": prec, "Recall": rec, "DF1": df1,
+            "NRMSE": nrmse, "Cat_F1": cat_f1, "Seq_NRMSE": seq_nrmse, "BDHD": bdhd
         }
 
-        # ---------------------------------------------------------
-        # Pillar 2: Risk Decision Performance (100% 完整保留)
-        # ---------------------------------------------------------
-        if len(all_risk_labels) > 0:
-            probs = np.concatenate(all_risk_probs)
-            labels = np.concatenate(all_risk_labels)
-            try:
-                auroc = roc_auc_score(labels, probs)
-                prauc = average_precision_score(labels, probs, pos_label=1)
-                ks_stat = self.compute_ks_stat(labels, probs)
-                brier_score = brier_score_loss(labels, probs)
+    # ==========================================
+    # 5. 开始模型对比实验
+    # ==========================================
 
-                preds_binary = (probs >= 0.5).astype(int)
-                risk_macro_f1 = f1_score(labels, preds_binary, average='macro')
+    X_tr_simple, X_val_simple = run_triple_simple_imputation(X_train_hybrid_corrupted, X_val_hybrid_corrupted)
 
-                risk_precision = precision_score(labels, preds_binary, pos_label=1)
-                risk_recall = recall_score(labels, preds_binary, pos_label=1)
-                risk_default_f1 = f1_score(labels, preds_binary, pos_label=1, average='binary')
-            except ValueError:
-                auroc, prauc, ks_stat, brier_score, risk_macro_f1, risk_precision, risk_recall, risk_default_f1 = 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-        else:
-            auroc, prauc, ks_stat, brier_score, risk_macro_f1, risk_precision, risk_recall, risk_default_f1 = 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    # ------------------------------------------
+    # Run Baseline 1: Logistic Regression (评分卡)
+    # ------------------------------------------
+    print("\n📌 1. 正在运行 Traditional: Logistic Regression (评分卡)...")
+    evaluate_baseline("Logistic Regression", X_tr_simple, X_val_simple, model_type="lr")
 
-        # 打印豪华的大成绩单 (100% 原汁原味保留 + BDHD 纯新增)
-        print(f"📊 [Pillar 1 - Latent State Fidelity]")
-        print(f"   📌 Ours Alignment: h_restore (流恢复) vs. h1 (完备上限)")
-        print(f"      - CKA Score (Topology):  {cka_score:.4f} (→ 1.0)")
-        print(f"      - Cosine Similarity:     {cosine_sim:.4f} (→ 1.0)")
-        print(f"      - L2 Distance (Scale):   {l2_dist:.4f} (↓ 0.0)")
-        print(f"   📌 Base Alignment: h0 (残缺) vs. h1 (完备上限)")
-        print(f"      - CKA Score (Topology):  {cka_h0:.4f} (→ 1.0)")
-        print(f"      - Cosine Similarity:     {cosine_h0:.4f} (→ 1.0)")
-        print(f"      - L2 Distance (Scale):   {l2_h0:.4f} (↓ 0.0)")
+    # ------------------------------------------
+    # Run Baseline 2: LightGBM (Native NaN)
+    # ------------------------------------------
+    print("\n📌 2. 正在运行 Tree-based: LightGBM (Native NaN)...")
+    df_tr_native = to_lgb_dataframe(X_train_hybrid_corrupted)
+    df_val_native = to_lgb_dataframe(X_val_hybrid_corrupted)
 
-        print(f"📊 [Pillar 2 - Risk Decision Performance]")
-        print(f"   - AUROC (Area under ROC): {auroc:.4f} (↑ 1.0)")
-        print(f"   - PR-AUC (Precision-Recall): {prauc:.4f} (↑ 1.0)")
-        print(f"   - KS Statistic (风控排队能力): {ks_stat:.4f} (↑ 1.0)")
-        print(f"   - Brier Score (概率校准误差): {brier_score:.4f} (↓ 0.0)")
-        print(f"   - Risk Classification Macro F1:    {risk_macro_f1:.4f} (↑ 1.0)")
-        print(f"   - Default Precision (坏人精确率):  {risk_precision:.4f} (↑ 1.0)")
-        print(f"   - Default Recall (坏人拦截召回率): {risk_recall:.4f} (↑ 1.0)")
-        print(f"   - Default F1-Score (坏人 F1 评分):  {risk_default_f1:.4f} (↑ 1.0)")
+    lgb_native = lgb.LGBMClassifier(n_estimators=100, learning_rate=0.05, max_depth=5, n_jobs=1, random_state=42, verbose=-1)
+    lgb_native.fit(df_tr_native, y_train)
+    probs_nat = lgb_native.predict_proba(df_val_native)[:, 1]
+    preds_nat = (probs_nat >= 0.5).astype(int)
 
-        print(f"📊 [🚀 Pillar 3 - Inter-Structure Dependency Preservation]")
-        print(f"   - BDHD Discrepancy (HSIC 非线性依赖差异): {bdhd_discrepancy:.4f} (↓ 0.0)  <-- 🚀 纯新增")
+    baselines_results["LightGBM (Native)"] = {
+        "AUC": roc_auc_score(y_val, probs_nat),
+        "PRAUC": average_precision_score(y_val, probs_nat, pos_label=1),
+        "KS": compute_ks_stat(y_val, probs_nat),
+        "Brier": brier_score_loss(y_val, probs_nat),
+        "Precision": precision_score(y_val, preds_nat, pos_label=1),
+        "Recall": recall_score(y_val, preds_nat, pos_label=1),
+        "DF1": f1_score(y_val, preds_nat, pos_label=1, average='binary'),
+        "NRMSE": np.nan, "Cat_F1": np.nan, "Seq_NRMSE": np.nan, "BDHD": np.nan
+    }
 
-        print(f"📊 [Pillar 4 - Physical Imputation Quality]")
-        print(f"   - Normalized RMSE (NRMSE): {nrmse:.4f} (↓ 0.0)")
-        print(f"   - Original RMSE:           {rmse:.4f} (↓ 0.0)")
-        print(f"   - Mean Absolute Error (MAE): {mae:.4f} (↓ 0.0)")
+    # ------------------------------------------
+    # Run Baseline 3: Mean/Mode Imputation + LightGBM
+    # ------------------------------------------
+    print("\n📌 3. 正在运行 Baseline: Mean/Mode Imputation + LightGBM...")
+    evaluate_baseline("Mean/Mode Imputation + LGBM", X_tr_simple, X_val_simple)
 
-        print(f"📊 [Pillar 4 - Imputation Quality (Categorical Table)]")
-        print(f"   - Classification Accuracy:  {cat_impute_acc:.4f} (↑ 1.0)")
-        print(f"   - Weighted F1-Score:        {cat_impute_weighted_f1:.4f} (↑ 1.0)")
-        print(f"   - Macro F1-Score:           {cat_impute_macro_f1:.4f} (↑ 1.0)")
-        print("     Column-wise Accuracy & Weighted F1 Details:")
-        for col_idx in range(num_cat_cols):
-            col_name = config.cat_columns[col_idx]
-            col_acc = column_accuracies[col_idx] if col_idx < len(column_accuracies) else 0.0
-            col_wf1 = column_weighted_f1s[col_idx] if col_idx < len(column_weighted_f1s) else 0.0
-            print(f"       - {col_name}: Accuracy: {col_acc:.4f} | Weighted-F1: {col_wf1:.4f}")
+    # ------------------------------------------
+    # Run Baseline 4: MICE + LightGBM
+    # ------------------------------------------
+    print("\n📌 4. 正在运行 Missing Imputation: MICE + LightGBM...")
+    imputer_mice = IterativeImputer(max_iter=10, random_state=42)
+    X_tr_mice = imputer_mice.fit_transform(X_train_hybrid_corrupted)
+    X_val_mice = imputer_mice.transform(X_val_hybrid_corrupted)
 
-        print(f"📊 [Pillar 4 - Imputation Quality (Temporal Sequence)]")
-        print(f"   - Sequence MSE:             {seq_mse:.4f} (↓ 0.0)")
-        print(f"   - Sequence MAE:             {seq_mae:.4f} (↓ 0.0)")
-        print(f"   - Dynamic Time Warping(DTW): {mean_dtw:.4f} (↓ 0.0)")
-        print("=========================================================\n")
+    evaluate_baseline("MICE + LightGBM", X_tr_mice, X_val_mice)
 
-        # 同步更新全量字典 (原汁原味全保留)
-        metrics_results.update({
-            "val_auroc": auroc,
-            "val_prauc": prauc,
-            "val_ks": ks_stat,
-            "val_brier": brier_score,
-            "val_risk_mf1": risk_macro_f1,
-            "val_risk_precision": risk_precision,
-            "val_risk_recall": risk_recall,
-            "val_risk_df1": risk_default_f1
-        })
+    # ------------------------------------------
+    # Run Baseline 5: KNN + LightGBM
+    # ------------------------------------------
+    print("\n📌 5. 正在运行 Generative Imputation: KNN + LightGBM...")
+    imputer_knn = KNNImputer(n_neighbors=5)
+    X_tr_knn = imputer_knn.fit_transform(X_train_hybrid_corrupted)
+    X_val_knn = imputer_knn.transform(X_val_hybrid_corrupted)
 
-        return metrics_results
+    evaluate_baseline("KNN + LightGBM", X_tr_knn, X_val_knn)
+
+    # ------------------------------------------
+    # 🚀 Run Baseline 6: Mixed-Type MissForest + LightGBM
+    # ------------------------------------------
+    print("\n📌 6. 正在运行 SOTA Imputation: Mixed MissForest (Classifier/Regressor) + LightGBM...")
+    mixed_mf = MixedMissForest(num_dim, cat_dim, seq_dim, max_iter=5, n_estimators=10, random_state=42)
+    X_tr_mf = mixed_mf.fit_transform(X_train_hybrid_corrupted)
+    X_val_mf = mixed_mf.fit_transform(X_val_hybrid_corrupted)
+
+    evaluate_baseline("MissForest + LightGBM", X_tr_mf, X_val_mf)
+
+    # ------------------------------------------
+    # Run Baseline 7: TabDDPM (官方 synthcity)
+    # ------------------------------------------
+    print("\n📌 7. 🚀 正在运行官方 SOTA Generative: TabDDPM (synthcity)...")
+    try:
+        from synthcity.plugins import Plugins
+
+        df_tr_ddpm = to_lgb_dataframe(X_tr_simple)
+        syn_model = Plugins().get("ddpm", n_iter=50)
+        syn_model.fit(df_tr_ddpm)
+
+        synthetic_df = syn_model.generate(count=len(df_tr_ddpm)).dataframe()
+        X_tr_tabddpm = synthetic_df.values
+
+        evaluate_baseline("TabDDPM (synthcity) + LGBM", X_tr_tabddpm, X_val_simple, is_imputed=False)
+
+    except Exception as e:
+        print(f"❌ [TabDDPM 运行失败]: {str(e)}")
+
+    # ==========================================
+    # 👑 打印学术级汇总表格 (包含 BDHD 列)
+    # ==========================================
+    print("\n" + "=" * 150)
+    print("🏆 ====== FinFlow-IR Baseline Imputation-Decision Tournament Results ======")
+    print("=" * 150)
+    print(
+        f"{'Model Name':<25} | {'AUROC':<7} | {'PR-AUC':<7} | {'KS':<6} | {'Brier':<6} | "
+        f"{'Default Prec':<12} | {'Default Rec':<11} | {'Default F1':<10} | {'NRMSE':<6} | {'Cat F1':<6} | {'Seq NRMSE':<9} | {'BDHD':<6}"
+    )
+    print("-" * 162)
+    for name, metrics in baselines_results.items():
+        print(f"{name:<25} | "
+              f"{format_metric(metrics['AUC'])}  | "
+              f"{format_metric(metrics['PRAUC'])}  | "
+              f"{format_metric(metrics['KS'])} | "
+              f"{format_metric(metrics['Brier'])} | "
+              f"{format_metric(metrics['Precision'])}      | "
+              f"{format_metric(metrics['Recall'])}     | "
+              f"{format_metric(metrics['DF1'])}   | "
+              f"{format_metric(metrics['NRMSE'])} | "
+              f"{format_metric(metrics['Cat_F1'])} | "
+              f"{format_metric(metrics['Seq_NRMSE'])} | "
+              f"{format_metric(metrics['BDHD'])}")
+    print("=" * 150 + "\n")
