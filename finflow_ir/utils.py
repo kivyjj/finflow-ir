@@ -21,9 +21,6 @@ def create_system(df_table: pd.DataFrame, df_seq: pd.DataFrame):
     # 2. Vector Field 初始化
     # 如果你的 LatentRestorationVectorField 不需要传 device 参数，去掉 device 即可
     vector_field = LatentRestorationVectorField()
-    #---------------abalation studies--------------
-    # vector_field = None
-    # ---------------abalation studies--------------
 
     # 4. 组装终极神明系统
     system = FlowMatchingSystem(

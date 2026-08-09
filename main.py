@@ -58,6 +58,7 @@ if __name__ == '__main__':
 
     # 1. 初始化 Wandb
     wandb.init(
+
         project="finflow-ir",
         name=f"{config.data_name}{config.mask_ratio}_{config.mask_ratio_modality}",
         config={

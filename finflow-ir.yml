@@ -34,3 +34,5 @@ dependencies:
     - torch
     - seaborn
     - tslearn
+    - lightbgm
+    - synthcity

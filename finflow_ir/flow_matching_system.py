@@ -6,6 +6,7 @@ from finflow_ir.modules.hybrid_data_encoder import MaskedHybridDataEncoder
 from finflow_ir.modules.hybrid_data_decoder import HybridDataDecoder
 from finflow_ir.modules.vector_field import LatentRestorationVectorField
 from finflow_ir.modules.context_aggregator import CrossModalContextAggregator
+from finflow_ir.modules.independent_context_aggregator import IndependentContextAggregator
 
 class FlowMatchingSystem(nn.Module):
     def __init__(
@@ -13,16 +14,16 @@ class FlowMatchingSystem(nn.Module):
             encoder: MaskedHybridDataEncoder,
             decoder: HybridDataDecoder,
             vector_field: LatentRestorationVectorField
-            # -------------------------abalation studies---------------------------
-            # vector_field: None
-            # -------------------------abalation studies--------------------------
     ):
         super().__init__()
         self.encoder = encoder
         self.decoder = decoder
         self.vector_field = vector_field
         # 实例化无监督对称特征打捞器 (Symmetric Relational Aggregator, SRA)
-        self.context_aggregator = CrossModalContextAggregator()
+        # self.context_aggregator = CrossModalContextAggregator()
+        #------------------ablation study----------------------------
+        self.context_aggregator = IndependentContextAggregator()
+        # ------------------ablation study---------------------------
 
         # 上下文增强型风险分类头 (Context-Augmented Risk Head)
         risk_input_dim = config.latent_dim * 2 + config.hidden_dim * 2
@@ -196,8 +197,8 @@ class FlowMatchingSystem(nn.Module):
             eval_mask_t_num = true_tab_num_mask - mask_tab_num_stu
             eval_mask_t_cat = true_tab_cat_mask - mask_tab_cat_stu
             eval_mask_s_feat = true_seq_missing - mask_seq_feat_stu
-
-            # C. 🚀 将完全无泄漏、高光滑度的 h_pred 喂给 Decoder 进行自监督插补
+            #
+            # # C. 🚀 将完全无泄漏、高光滑度的 h_pred 喂给 Decoder 进行自监督插补
             out_num_p, out_cat_p, out_seq_p = self.decoder(h_pred)
             recon_loss_path_raw, _, _, _ = self.reconstruction_loss(
                 out_num_p, out_cat_p, out_seq_p, gt_num, gt_cat, gt_seq,
@@ -210,13 +211,17 @@ class FlowMatchingSystem(nn.Module):
             weight = 0.5 + 0.5 * t
             recon_loss_path = (weight.squeeze(-1) * recon_loss_path_raw).mean()
             epoch_val = getattr(self, 'current_epoch', 1)
-
-            # 融合重构损失
-            w_teacher, w_path = 0.2, 0.8
+            #
+            # # 融合重构损失
+            if epoch_val <= 20:
+                w_teacher, w_path = 0.8, 0.2
+            elif epoch_val <= 40:
+                w_teacher, w_path = 0.6, 0.4
+            elif epoch_val <= 50:
+                w_teacher, w_path = 0.4, 0.6
+            else:
+                w_teacher, w_path = 0.2, 0.8
             recon_loss = w_teacher * recon_loss_teacher + w_path * recon_loss_path
-            # -----------------------abalation studies-------------------
-            # recon_loss = recon_loss_path_raw.mean()
-            # -----------------------abalation studies-------------------
 
             # -----------------------------------
             # 阶段 4：双路径决策监督 (Path-Wise Risk Loss)
@@ -238,9 +243,6 @@ class FlowMatchingSystem(nn.Module):
             risk_loss_path = F.binary_cross_entropy_with_logits(risk_logits_p, risk_label, pos_weight=pos_weight_tensor)
 
             risk_loss = 1.0 * risk_loss_teacher + 0.5 * risk_loss_path
-            #---------------abalation studies----------------------------
-            # risk_loss = F.binary_cross_entropy_with_logits(risk_logits_p, risk_label, pos_weight=pos_weight_tensor)
-            # ---------------abalation studies---------------------------
 
             # -----------------------------------
             # 阶段 5：Flow Matching 桥损失计算 (SLFB 随机桥路径)
@@ -258,9 +260,6 @@ class FlowMatchingSystem(nn.Module):
             )
             target_velocity = h1.detach() - h0
             flow_loss = F.mse_loss(pred_velocity_flow, target_velocity, reduction='mean')
-            # ---------------abalation  studies--------------------
-            # flow_loss = torch.tensor(0.0, device=device)
-            # ---------------abalation  studies--------------------
             # -----------------------------------
             # 阶段 6：总体联合优化
             # -----------------------------------
@@ -289,15 +288,13 @@ class FlowMatchingSystem(nn.Module):
             )
 
             tab_context, seq_context = self.context_aggregator(h0, z_tab_stu, z_seq_stu, seq_padding_mask)
+
             h_restore = self.restore_latent(h0, tab_context, seq_context, steps=config.num_ode_steps)
-            # ---------------abalation  studies--------------------
-            # h_restore = h0
-            # ---------------abalation  studies--------------------
 
             # 推理时，分类器也同步合并高阶上下文进行无偏差决策
 
-            tab_context_restore, seq_context_restore = self.context_aggregator(h_restore, z_tab_stu, z_seq_stu,
-                                                                               seq_padding_mask)
+            tab_context_restore, seq_context_restore = self.context_aggregator(h_restore, z_tab_stu, z_seq_stu, seq_padding_mask)
+
             risk_input_restore = torch.cat([h_restore, tab_context_restore, seq_context_restore], dim=-1)
             risk_logits = self.risk_head(risk_input_restore).squeeze(-1)
             risk_prob = torch.sigmoid(risk_logits)

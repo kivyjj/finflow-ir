@@ -65,6 +65,9 @@ class MaskedHybridDataEncoder(nn.Module):
             feat = self.table_num_proj[i](table_num_data[:, i:i + 1]).unsqueeze(1)
             m_num = mask_tab_num[:, i:i + 1].unsqueeze(-1)
             feat = feat * m_num + self.mask_token_num[i].unsqueeze(0).unsqueeze(0) * (1 - m_num)
+            # -------------------------ablation study------------------------------------
+            # feat = feat * m_num + 0.0 * (1 - m_num)
+            # -------------------------ablation study------------------------------------
             z_num_list.append(feat)
         z_num_feat = torch.cat(z_num_list, dim=1)
 
@@ -72,7 +75,10 @@ class MaskedHybridDataEncoder(nn.Module):
         for i, emb in enumerate(self.static_cat_emb):
             feat = emb(table_cat_data[:, i]).unsqueeze(1)
             m_cat = mask_tab_cat[:, i:i + 1].unsqueeze(-1)
-            feat = feat * m_cat + self.mask_token_cat[i].unsqueeze(0).unsqueeze(0) * (1 - m_cat)
+            # feat = feat * m_cat + self.mask_token_cat[i].unsqueeze(0).unsqueeze(0) * (1 - m_cat)
+            #-------------------------ablation study------------------------------------
+            feat = feat * m_cat + 0.0 * (1 - m_cat)
+            # -------------------------ablation study------------------------------------
             z_cat_feats.append(feat)
         z_cat_feat = torch.cat(z_cat_feats, dim=1)
 
@@ -88,11 +94,17 @@ class MaskedHybridDataEncoder(nn.Module):
         mask_emb = self.seq_pattern_proj(missing_pattern)
 
         z_seq = z_seq_raw + mask_emb
+        # -------------------------ablation study------------------------------------
+        # z_seq = z_seq_raw
+        # -------------------------ablation study------------------------------------
         z_seq = self.pos_encoder(z_seq)
 
         # 极端情况兜底：全盘替换为 mask_token_seq
         m_mod_seq = mod_mask_seq.unsqueeze(-1)
         z_seq = z_seq * m_mod_seq + self.mask_token_seq * (1 - m_mod_seq)
+        # -------------------------ablation study------------------------------------
+        # z_seq = z_seq * m_mod_seq + 0.0 * (1 - m_mod_seq)
+        # -------------------------ablation study------------------------------------
 
         # =======================================================
         # 3. 跨模态交互 (Single-shot Semantic Exchange)
