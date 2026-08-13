@@ -123,7 +123,10 @@ class MaskedHybridDataEncoder(nn.Module):
         seq_enhanced, _ = self.s2t_attn(
             query=z_seq_norm, key=z_table_norm, value=z_table_norm, key_padding_mask=None
         )
-
+        #---------------------ablation study----------------------------#
+        # table_enhanced = z_table_norm
+        # seq_enhanced = z_seq_norm
+        # ---------------------ablation study----------------------------#
         # =======================================================
         # 4. 动态查询池化 (Dynamic Query Pooling)
         # =======================================================

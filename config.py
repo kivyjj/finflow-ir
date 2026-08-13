@@ -20,7 +20,7 @@ class Config:
     learning_rate: float = 2e-4
     weight_decay: float = 1e-4
     guidance_scale: float = 2.0
-    epochs: int = 30
+    epochs: int = 60
 
     # 流匹配参数
     num_ode_steps: int = 50

@@ -227,43 +227,43 @@ class FlowMatchingSystem(nn.Module):
             # 阶段 4：双路径决策监督 (Path-Wise Risk Loss)
             # 🚀 分类器也同步在纯净、无泄露的 h_pred 域上训练，实现 100% 域对齐
             # -----------------------------------
-            # risk_label = batch_dict["risk_label"].to(device).float()
-            #
-            # pos_weight_tensor = torch.tensor([self.pos_weight], device=device)
-            #
-            # # A. Teacher 决策在 100% 完备域上训练 (完美对齐 Teacher 上下文)
-            # risk_input_t = torch.cat([h1, tab_context_teacher, seq_context_teacher], dim=-1)
-            # risk_logits_t = self.risk_head(risk_input_t).squeeze(-1)
-            # risk_loss_teacher = F.binary_cross_entropy_with_logits(risk_logits_t, risk_label, pos_weight=pos_weight_tensor)
-            #
-            # # B. Student 决策在模型预测出的完整状态 h_pred 域上训练 (完美对齐 Student 上下文)
-            # tab_context_pred, seq_context_pred = self.context_aggregator(h_pred, z_tab_stu, z_seq_stu, seq_padding_mask)
-            # risk_input_p = torch.cat([h_pred, tab_context_pred, seq_context_pred], dim=-1)
-            # risk_logits_p = self.risk_head(risk_input_p).squeeze(-1)
-            # risk_loss_path = F.binary_cross_entropy_with_logits(risk_logits_p, risk_label, pos_weight=pos_weight_tensor)
-            #
-            # risk_loss = 1.0 * risk_loss_teacher + 0.5 * risk_loss_path
+            risk_label = batch_dict["risk_label"].to(device).float()
+
+            pos_weight_tensor = torch.tensor([self.pos_weight], device=device)
+
+            # A. Teacher 决策在 100% 完备域上训练 (完美对齐 Teacher 上下文)
+            risk_input_t = torch.cat([h1, tab_context_teacher, seq_context_teacher], dim=-1)
+            risk_logits_t = self.risk_head(risk_input_t).squeeze(-1)
+            risk_loss_teacher = F.binary_cross_entropy_with_logits(risk_logits_t, risk_label, pos_weight=pos_weight_tensor)
+
+            # B. Student 决策在模型预测出的完整状态 h_pred 域上训练 (完美对齐 Student 上下文)
+            tab_context_pred, seq_context_pred = self.context_aggregator(h_pred, z_tab_stu, z_seq_stu, seq_padding_mask)
+            risk_input_p = torch.cat([h_pred, tab_context_pred, seq_context_pred], dim=-1)
+            risk_logits_p = self.risk_head(risk_input_p).squeeze(-1)
+            risk_loss_path = F.binary_cross_entropy_with_logits(risk_logits_p, risk_label, pos_weight=pos_weight_tensor)
+
+            risk_loss = 1.0 * risk_loss_teacher + 0.5 * risk_loss_path
 
             # --------------w/o Risk Guidance---------------------
             # 阶段 4：双路径决策监督 (消融变体 4: w/o Risk Guidance)
             # -----------------------------------
-            risk_label = batch_dict["risk_label"].to(device).float()
-            pos_weight_tensor = torch.tensor([self.pos_weight], device=device)
-
-            # 1. Teacher 分支：分类头正常训练，但截断对 h1 和 encoder 的梯度！
-            risk_input_t = torch.cat([h1.detach(), tab_context_teacher.detach(), seq_context_teacher.detach()], dim=-1)
-            risk_logits_t = self.risk_head(risk_input_t).squeeze(-1)
-            risk_loss_teacher = F.binary_cross_entropy_with_logits(risk_logits_t, risk_label,
-                                                                   pos_weight=pos_weight_tensor)
-
-            # 2. Student 分支：分类头正常训练，但截断对 h_pred、encoder 和 vector_field 的梯度！
-            tab_context_pred, seq_context_pred = self.context_aggregator(h_pred, z_tab_stu, z_seq_stu, seq_padding_mask)
-            risk_input_p = torch.cat([h_pred.detach(), tab_context_pred.detach(), seq_context_pred.detach()], dim=-1)
-            risk_logits_p = self.risk_head(risk_input_p).squeeze(-1)
-            risk_loss_path = F.binary_cross_entropy_with_logits(risk_logits_p, risk_label, pos_weight=pos_weight_tensor)
-
-            # 3. 风险损失正常加总，用于更新 risk_head 本身的参数
-            risk_loss = 1.0 * risk_loss_teacher + 0.5 * risk_loss_path
+            # risk_label = batch_dict["risk_label"].to(device).float()
+            # pos_weight_tensor = torch.tensor([self.pos_weight], device=device)
+            #
+            # # 1. Teacher 分支：分类头正常训练，但截断对 h1 和 encoder 的梯度！
+            # risk_input_t = torch.cat([h1.detach(), tab_context_teacher.detach(), seq_context_teacher.detach()], dim=-1)
+            # risk_logits_t = self.risk_head(risk_input_t).squeeze(-1)
+            # risk_loss_teacher = F.binary_cross_entropy_with_logits(risk_logits_t, risk_label,
+            #                                                        pos_weight=pos_weight_tensor)
+            #
+            # # 2. Student 分支：分类头正常训练，但截断对 h_pred、encoder 和 vector_field 的梯度！
+            # tab_context_pred, seq_context_pred = self.context_aggregator(h_pred, z_tab_stu, z_seq_stu, seq_padding_mask)
+            # risk_input_p = torch.cat([h_pred.detach(), tab_context_pred.detach(), seq_context_pred.detach()], dim=-1)
+            # risk_logits_p = self.risk_head(risk_input_p).squeeze(-1)
+            # risk_loss_path = F.binary_cross_entropy_with_logits(risk_logits_p, risk_label, pos_weight=pos_weight_tensor)
+            #
+            # # 3. 风险损失正常加总，用于更新 risk_head 本身的参数
+            # risk_loss = 1.0 * risk_loss_teacher + 0.5 * risk_loss_path
             # --------------w/o Risk Guidance---------------------
 
             # -----------------------------------
