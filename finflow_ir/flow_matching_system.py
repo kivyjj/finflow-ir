@@ -20,9 +20,9 @@ class FlowMatchingSystem(nn.Module):
         self.decoder = decoder
         self.vector_field = vector_field
         # 实例化无监督对称特征打捞器 (Symmetric Relational Aggregator, SRA)
-        # self.context_aggregator = CrossModalContextAggregator()
+        self.context_aggregator = CrossModalContextAggregator()
         #------------------ablation study----------------------------
-        self.context_aggregator = IndependentContextAggregator()
+        # self.context_aggregator = IndependentContextAggregator()
         # ------------------ablation study---------------------------
 
         # 上下文增强型风险分类头 (Context-Augmented Risk Head)
@@ -94,7 +94,7 @@ class FlowMatchingSystem(nn.Module):
         seq_error = ((out_seq - gt_seq) ** 2) * mask_seq_missing
         loss_seq = seq_error.sum() / mask_seq_missing.sum().clamp(min=1.0)
 
-        recon_loss = loss_num + loss_cat + loss_seq
+        recon_loss = 2.0 * loss_num + 1.0 * loss_cat + 1.0 * loss_seq
         return recon_loss, loss_num, loss_cat, loss_seq
 
     # =====================================================
@@ -213,14 +213,15 @@ class FlowMatchingSystem(nn.Module):
             epoch_val = getattr(self, 'current_epoch', 1)
             #
             # # 融合重构损失
-            if epoch_val <= 20:
-                w_teacher, w_path = 0.8, 0.2
-            elif epoch_val <= 40:
-                w_teacher, w_path = 0.6, 0.4
-            elif epoch_val <= 50:
-                w_teacher, w_path = 0.4, 0.6
-            else:
-                w_teacher, w_path = 0.2, 0.8
+            # if epoch_val <= 20:
+            #     w_teacher, w_path = 0.8, 0.2
+            # elif epoch_val <= 40:
+            #     w_teacher, w_path = 0.6, 0.4
+            # elif epoch_val <= 50:
+            #     w_teacher, w_path = 0.4, 0.6
+            # else:
+            #     w_teacher, w_path = 0.2, 0.8
+            w_teacher, w_path = 0.6, 0.4
             recon_loss = w_teacher * recon_loss_teacher + w_path * recon_loss_path
 
             # -----------------------------------

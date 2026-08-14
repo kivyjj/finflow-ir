@@ -117,15 +117,15 @@ class MaskedHybridDataEncoder(nn.Module):
             all_masked = key_padding_mask.all(dim=1)
             key_padding_mask[all_masked, 0] = False
 
-        table_enhanced, _ = self.t2s_attn(
-            query=z_table_norm, key=z_seq_norm, value=z_seq_norm, key_padding_mask=key_padding_mask
-        )
-        seq_enhanced, _ = self.s2t_attn(
-            query=z_seq_norm, key=z_table_norm, value=z_table_norm, key_padding_mask=None
-        )
+        # table_enhanced, _ = self.t2s_attn(
+        #     query=z_table_norm, key=z_seq_norm, value=z_seq_norm, key_padding_mask=key_padding_mask
+        # )
+        # seq_enhanced, _ = self.s2t_attn(
+        #     query=z_seq_norm, key=z_table_norm, value=z_table_norm, key_padding_mask=None
+        # )
         #---------------------ablation study----------------------------#
-        # table_enhanced = z_table_norm
-        # seq_enhanced = z_seq_norm
+        table_enhanced = z_table_norm
+        seq_enhanced = z_seq_norm
         # ---------------------ablation study----------------------------#
         # =======================================================
         # 4. 动态查询池化 (Dynamic Query Pooling)
