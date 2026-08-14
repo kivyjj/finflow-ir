@@ -15,25 +15,25 @@ missing_ratios = ['10%/5%', '20%/10%', '30%/20%', '50%/30%']
 x = np.arange(len(missing_ratios))
 
 # 各模型指标数据
-ff_auroc  = [0.7195, 0.7199, 0.7206, 0.7145]
-ff_ks     = [0.3263, 0.3354, 0.3330, 0.3197]
-ff_rec    = [0.5680, 0.5760, 0.5139, 0.5535]
-ff_f1     = [0.2378, 0.2428, 0.2489, 0.2344]
+ff_auroc  = [0.7522, 0.7421, 0.7406, 0.7397]
+ff_ks     = [0.3814, 0.3543, 0.3649, 0.3695]
+ff_seq    = [0.3867, 0.3798, 0.3551, 0.3766]
+ff_catf1  = [0.4182, 0.4443, 0.4341, 0.4343]
 
-lgb_auroc = [0.7195, 0.7245, 0.7015, 0.6856]
-lgb_ks    = [0.3263, 0.3322, 0.2933, 0.2637]
-lgb_rec   = [0.0073, 0.0061, 0.0097, 0.0000]
-lgb_f1    = [0.0143, 0.0120, 0.0097, 0.0000]
+lgb_auroc = [0.7322, 0.7223, 0.6987, 0.6746]
+lgb_ks    = [0.3531, 0.3355, 0.2808, 0.2459]
+lgb_seq   = [0.9931, 0.9939, 0.9933, 0.9933]
+lgb_catf1 = [0.2809, 0.2602, 0.2595, 0.2818]
 
-mice_auroc = [0.7195, 0.7175, 0.6962, 0.6802]
-mice_ks    = [0.3263, 0.3306, 0.2940, 0.2653]
-mice_rec   = [0.0085, 0.0012, 0.0061, 0.0012]
-mice_f1    = [0.0167, 0.0024, 0.0061, 0.0024]
+mice_auroc = [0.7336, 0.7175, 0.6962, 0.6802]
+mice_ks    = [0.3665, 0.3306, 0.2940, 0.2653]
+mice_seq   = [0.6217, 0.6812, 0.7535, 0.8070]
+mice_catf1 = [0.2912, 0.2967, 0.2837, 0.2733]
 
-mf_auroc  = [0.7195, 0.7213, 0.6927, 0.6637]
-mf_ks     = [0.3263, 0.3288, 0.2835, 0.2372]
-mf_rec    = [0.0073, 0.0024, 0.0024, 0.0012]
-mf_f1     = [0.0144, 0.0048, 0.0024, 0.0024]
+mf_auroc  = [0.7258, 0.7213, 0.6927, 0.6637]
+mf_ks     = [0.3377, 0.3288, 0.2835, 0.2372]
+mf_seq    = [0.7391, 0.6873, 0.7562, 0.8141]
+mf_catf1  = [0.4320, 0.3954, 0.3791, 0.3958]
 
 # 2. 创建 2x2 画布
 fig, axes = plt.subplots(2, 2, figsize=(11, 8.5), sharex=True)
@@ -46,12 +46,12 @@ c_mf   = '#9467bd'  # 紫色
 
 # (a) AUROC
 axes[0, 0].plot(x, ff_auroc, '*-', color=c_ff, label='FinFlow-IR (Ours)', linewidth=2.5, markersize=9)
-axes[0, 0].plot(x, lgb_auroc, 'o--', color=c_lgb, label='LGBM Native', linewidth=1.8, markersize=6)
+axes[0, 0].plot(x, lgb_auroc, 'o--', color=c_lgb, label='Mean/Mode Imputation +LGBM', linewidth=1.8, markersize=6)
 axes[0, 0].plot(x, mice_auroc, 's--', color=c_mice, label='MICE + LGBM', linewidth=1.8, markersize=6)
 axes[0, 0].plot(x, mf_auroc, '^--', color=c_mf, label='MissForest + LGBM', linewidth=1.8, markersize=6)
 axes[0, 0].set_title('(a) AUROC (↑)', fontsize=12, fontweight='bold')
 axes[0, 0].set_ylabel('Score', fontsize=11)
-axes[0, 0].set_ylim(0.65, 0.735)
+axes[0, 0].set_ylim(0.65, 0.76)
 axes[0, 0].grid(True)
 axes[0, 0].legend(frameon=True, facecolor='white', edgecolor='none', fontsize=9.5, loc='lower left')
 
@@ -61,32 +61,32 @@ axes[0, 1].plot(x, lgb_ks, 'o--', color=c_lgb, label='LGBM Native', linewidth=1.
 axes[0, 1].plot(x, mice_ks, 's--', color=c_mice, label='MICE + LGBM', linewidth=1.8, markersize=6)
 axes[0, 1].plot(x, mf_ks, '^--', color=c_mf, label='MissForest + LGBM', linewidth=1.8, markersize=6)
 axes[0, 1].set_title('(b) KS Statistic (↑)', fontsize=12, fontweight='bold')
-axes[0, 1].set_ylim(0.23, 0.35)
+axes[0, 1].set_ylim(0.23, 0.40)
 axes[0, 1].grid(True)
 
-# (c) Default Recall (带画中画放大 Zoom Inset)
-axes[1, 0].plot(x, ff_rec, '*-', color=c_ff, label='FinFlow-IR (Ours)', linewidth=2.5, markersize=9)
-axes[1, 0].plot(x, lgb_rec, 'o--', color=c_lgb, label='LGBM Native', linewidth=1.8, markersize=6)
-axes[1, 0].plot(x, mice_rec, 's--', color=c_mice, label='MICE + LGBM', linewidth=1.8, markersize=6)
-axes[1, 0].plot(x, mf_rec, '^--', color=c_mf, label='MissForest + LGBM', linewidth=1.8, markersize=6)
-axes[1, 0].set_title('(c) Default Recall (↑)', fontsize=12, fontweight='bold')
+# (c) Default Recall
+axes[1, 0].plot(x, ff_seq, '*-', color=c_ff, label='FinFlow-IR (Ours)', linewidth=2.5, markersize=9)
+axes[1, 0].plot(x, lgb_seq, 'o--', color=c_lgb, label='LGBM Native', linewidth=1.8, markersize=6)
+axes[1, 0].plot(x, mice_seq, 's--', color=c_mice, label='MICE + LGBM', linewidth=1.8, markersize=6)
+axes[1, 0].plot(x, mf_seq, '^--', color=c_mf, label='MissForest + LGBM', linewidth=1.8, markersize=6)
+axes[1, 0].set_title('(c) Temporal NRMSE (↓)', fontsize=12, fontweight='bold')
 axes[1, 0].set_xlabel('Missingness Protocol ($r_{feat} \,/\, r_{struct}$)', fontsize=11)
 axes[1, 0].set_ylabel('Score', fontsize=11)
 axes[1, 0].set_xticks(x)
 axes[1, 0].set_xticklabels(missing_ratios)
-axes[1, 0].set_ylim(-0.02, 0.65)  # 🚀 统一纵轴刻度上限至 0.65
+axes[1, 0].set_ylim(0.30, 1.10)
 axes[1, 0].grid(True)
 
 # (d) Default F1-Score
-axes[1, 1].plot(x, ff_f1, '*-', color=c_ff, label='FinFlow-IR (Ours)', linewidth=2.5, markersize=9)
-axes[1, 1].plot(x, lgb_f1, 'o--', color=c_lgb, label='LGBM Native', linewidth=1.8, markersize=6)
-axes[1, 1].plot(x, mice_f1, 's--', color=c_mice, label='MICE + LGBM', linewidth=1.8, markersize=6)
-axes[1, 1].plot(x, mf_f1, '^--', color=c_mf, label='MissForest + LGBM', linewidth=1.8, markersize=6)
-axes[1, 1].set_title('(d) Default F1 (↑)', fontsize=12, fontweight='bold')
+axes[1, 1].plot(x, ff_catf1, '*-', color=c_ff, label='FinFlow-IR (Ours)', linewidth=2.5, markersize=9)
+axes[1, 1].plot(x, lgb_catf1, 'o--', color=c_lgb, label='LGBM Native', linewidth=1.8, markersize=6)
+axes[1, 1].plot(x, mice_catf1, 's--', color=c_mice, label='MICE + LGBM', linewidth=1.8, markersize=6)
+axes[1, 1].plot(x, mf_catf1, '^--', color=c_mf, label='MissForest + LGBM', linewidth=1.8, markersize=6)
+axes[1, 1].set_title('(d) Categorical F1 (↑)', fontsize=12, fontweight='bold')
 axes[1, 1].set_xlabel('Missingness Protocol ($r_{feat} \,/\, r_{struct}$)', fontsize=11)
 axes[1, 1].set_xticks(x)
 axes[1, 1].set_xticklabels(missing_ratios)
-axes[1, 1].set_ylim(-0.01, 0.30)  # 🚀 统一纵轴刻度上限至 0.30
+axes[1, 1].set_ylim(0.25, 0.45)
 axes[1, 1].grid(True)
 
 plt.tight_layout()

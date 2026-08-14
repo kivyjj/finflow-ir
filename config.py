@@ -100,6 +100,7 @@ class Config:
     # 数据路径
     # data_name = "private_data"
     data_name = "home_credit"
+    # data_name = "fannie_mae"
     # data_path_table: str = "dataset/input/fannie_mae_tabular.csv"
     # data_path_seq: str = "dataset/input/fannie_mae_sequence.csv"
     # data_path_table: str = "dataset/input/static.csv"
