@@ -35,24 +35,15 @@ class MaskedHybridDataEncoder(nn.Module):
         # ------------------- 时序投影与缺失模式编码 -------------------
         if seq_feat_dim is not None:
             self.seq_proj = nn.Linear(seq_feat_dim, config.latent_dim)
-
-            # Missing Pattern Encoding
             self.seq_pattern_proj = nn.Linear(seq_feat_dim, config.latent_dim)
-            self.pos_encoder = PositionalEncoding(config.latent_dim, max_len=seq_len) # 注意这里换成 latent_dim 保持对齐
-
-        # ------------------- 跨模态交互 -------------------
-        self.pre_norm_table = nn.LayerNorm(config.latent_dim)
-        self.pre_norm_seq = nn.LayerNorm(config.latent_dim)
-
-        self.t2s_attn = nn.MultiheadAttention(config.latent_dim, num_heads=config.num_heads, dropout=config.dropout, batch_first=True)
-        self.s2t_attn = nn.MultiheadAttention(config.latent_dim, num_heads=config.num_heads, dropout=config.dropout, batch_first=True)
+            self.pos_encoder = PositionalEncoding(config.latent_dim, max_len=seq_len)
 
         # ------------------- 动态 Attention Pooling -------------------
         self.tab_pool_attn = nn.MultiheadAttention(config.latent_dim, num_heads=4, batch_first=True)
         self.seq_pool_attn = nn.MultiheadAttention(config.latent_dim, num_heads=4, batch_first=True)
 
         # 输出潜状态的归一化 (512 维)
-        self.latent_norm = nn.LayerNorm(config.latent_dim * 2)
+        # self.latent_norm = nn.LayerNorm(config.latent_dim * 2)
 
     def forward(self, table_num_data, table_cat_data, seq_data, seq_padding_mask,
                 mask_tab_num, mask_tab_cat, mask_seq_feat, mod_mask_tab, mod_mask_seq):
@@ -75,9 +66,9 @@ class MaskedHybridDataEncoder(nn.Module):
         for i, emb in enumerate(self.static_cat_emb):
             feat = emb(table_cat_data[:, i]).unsqueeze(1)
             m_cat = mask_tab_cat[:, i:i + 1].unsqueeze(-1)
-            # feat = feat * m_cat + self.mask_token_cat[i].unsqueeze(0).unsqueeze(0) * (1 - m_cat)
+            feat = feat * m_cat + self.mask_token_cat[i].unsqueeze(0).unsqueeze(0) * (1 - m_cat)
             #-------------------------ablation study------------------------------------
-            feat = feat * m_cat + 0.0 * (1 - m_cat)
+            # feat = feat * m_cat + 0.0 * (1 - m_cat)
             # -------------------------ablation study------------------------------------
             z_cat_feats.append(feat)
         z_cat_feat = torch.cat(z_cat_feats, dim=1)
@@ -105,51 +96,34 @@ class MaskedHybridDataEncoder(nn.Module):
         # -------------------------ablation study------------------------------------
         # z_seq = z_seq * m_mod_seq + 0.0 * (1 - m_mod_seq)
         # -------------------------ablation study------------------------------------
-
         # =======================================================
-        # 3. 跨模态交互 (Single-shot Semantic Exchange)
+        # 3. 动态查询池化 (Dynamic Query Pooling)
         # =======================================================
-        z_table_norm = self.pre_norm_table(z_table)
-        z_seq_norm = self.pre_norm_seq(z_seq)
+        tab_q = z_table.mean(dim=1, keepdim=True)
+        table_pooled, _ = self.tab_pool_attn(query=tab_q, key=z_table, value=z_table)
+        table_pooled = table_pooled.squeeze(1)
 
         key_padding_mask = (seq_padding_mask == 0) if seq_padding_mask is not None else None
         if key_padding_mask is not None:
             all_masked = key_padding_mask.all(dim=1)
             key_padding_mask[all_masked, 0] = False
 
-        # table_enhanced, _ = self.t2s_attn(
-        #     query=z_table_norm, key=z_seq_norm, value=z_seq_norm, key_padding_mask=key_padding_mask
-        # )
-        # seq_enhanced, _ = self.s2t_attn(
-        #     query=z_seq_norm, key=z_table_norm, value=z_table_norm, key_padding_mask=None
-        # )
-        #---------------------ablation study----------------------------#
-        table_enhanced = z_table_norm
-        seq_enhanced = z_seq_norm
-        # ---------------------ablation study----------------------------#
-        # =======================================================
-        # 4. 动态查询池化 (Dynamic Query Pooling)
-        # =======================================================
-        tab_q = table_enhanced.mean(dim=1, keepdim=True)
-        table_pooled, _ = self.tab_pool_attn(query=tab_q, key=table_enhanced, value=table_enhanced)
-        table_pooled = table_pooled.squeeze(1)
-
         if seq_padding_mask is not None:
             seq_mask_expanded = seq_padding_mask.unsqueeze(-1)
-            seq_q = (seq_enhanced * seq_mask_expanded).sum(dim=1, keepdim=True) / seq_mask_expanded.sum(dim=1, keepdim=True).clamp(min=1)
+            seq_q = (z_seq * seq_mask_expanded).sum(dim=1, keepdim=True) / seq_mask_expanded.sum(dim=1, keepdim=True).clamp(min=1)
         else:
-            seq_q = seq_enhanced.mean(dim=1, keepdim=True)
+            seq_q = z_seq.mean(dim=1, keepdim=True)
 
-        seq_pooled, _ = self.seq_pool_attn(query=seq_q, key=seq_enhanced, value=seq_enhanced, key_padding_mask=key_padding_mask)
+        seq_pooled, _ = self.seq_pool_attn(query=seq_q, key=z_seq, value=z_seq, key_padding_mask=key_padding_mask)
         seq_pooled = seq_pooled.squeeze(1)
 
         # =======================================================
         # 5. 联合状态输出 (Incomplete Hypothesis / Perfect State)
         # =======================================================
         h_state = torch.cat([table_pooled, seq_pooled], dim=-1)
-        h_state = self.latent_norm(h_state)
+        # h_state = self.latent_norm(h_state)
 
-        return h_state, z_table_norm, z_seq_norm
+        return h_state, z_table, z_seq
 
 class PositionalEncoding(nn.Module):
     def __init__(self, d_model, max_len=5000, dropout=0.1):
