@@ -20,7 +20,7 @@ class Config:
     learning_rate: float = 2e-4
     weight_decay: float = 1e-4
     guidance_scale: float = 2.0
-    epochs: int = 60
+    epochs: int = 40
 
     # 流匹配参数
     num_ode_steps: int = 50
@@ -47,8 +47,8 @@ class Config:
     # table_cat_dim: int = 7
     # seq_dim: int = 1
     # seq_len: int = 9
-    #
-    # # HOME CREDIT 列配置
+
+    # HOME CREDIT 列配置
     id_col: str = 'SK_ID_CURR'
     num_columns = [
         'EXT_SOURCE_1', 'EXT_SOURCE_2', 'EXT_SOURCE_3',
@@ -90,12 +90,6 @@ class Config:
 
     # 保存地址
     save_dir: str = 'dataset/output'
-
-    #tstr
-    # is_categorical_target = True
-    # target_col_idx = 6
-    is_categorical_target = False
-    target_col_idx = 1
 
     # 数据路径
     # data_name = "private_data"

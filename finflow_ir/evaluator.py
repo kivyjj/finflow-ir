@@ -173,6 +173,32 @@ class Evaluator:
             print(f"⚠️ [BDHD 计算提示]: {str(e)}")
             return 0.0
 
+    @staticmethod
+    def compute_capture_at_k(labels, probs, k_percent):
+        """
+        计算 Top-K% 风险排查捕获率 (Default Capture@K%)
+        - labels: 真实标签 (0为好人, 1为违约坏人)
+        - probs: 模型预测的违约概率 p
+        - k_percent: 排查比例 (例如 0.05 代表 Top 5%, 0.10 代表 Top 10%)
+        """
+        N = len(labels)
+        total_positives = np.sum(labels == 1)
+        if total_positives == 0 or N == 0:
+            return 0.0
+
+        # 1. 根据预测风险概率降序排列
+        sorted_indices = np.argsort(probs)[::-1]
+
+        # 2. 截取排在前 K% 的最高风险客户数量
+        top_k_count = int(np.ceil(k_percent * N))
+        top_k_indices = sorted_indices[:top_k_count]
+
+        # 3. 计算排查出的真实违约坏人数量及捕获率 (%)
+        captured_positives = np.sum(labels[top_k_indices] == 1)
+        capture_rate = (captured_positives / total_positives) * 100.0
+
+        return float(capture_rate)
+
     @torch.no_grad()
     def evaluate(self, val_loader):
         """
@@ -450,10 +476,14 @@ class Evaluator:
                 risk_precision = precision_score(labels, preds_binary, pos_label=1)
                 risk_recall = recall_score(labels, preds_binary, pos_label=1)
                 risk_default_f1 = f1_score(labels, preds_binary, pos_label=1, average='binary')
+
+                cap_5 = self.compute_capture_at_k(labels, probs, 0.05)
+                cap_10 = self.compute_capture_at_k(labels, probs, 0.10)
+                cap_20 = self.compute_capture_at_k(labels, probs, 0.20)
             except ValueError:
-                auroc, prauc, ks_stat, brier_score, risk_macro_f1, risk_precision, risk_recall, risk_default_f1 = 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+                auroc, prauc, ks_stat, brier_score, risk_macro_f1, risk_precision, risk_recall, risk_default_f1, cap_5, cap_10, cap_20 = 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         else:
-            auroc, prauc, ks_stat, brier_score, risk_macro_f1, risk_precision, risk_recall, risk_default_f1 = 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+            auroc, prauc, ks_stat, brier_score, risk_macro_f1, risk_precision, risk_recall, risk_default_f1, cap_5, cap_10, cap_20 = 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
         # 打印豪华的大成绩单 (100% 原汁原味保留 + BDHD 纯新增)
         print(f"📊 [Pillar 1 - Latent State Fidelity]")
@@ -475,6 +505,10 @@ class Evaluator:
         print(f"   - Default Precision (坏人精确率):  {risk_precision:.4f} (↑ 1.0)")
         print(f"   - Default Recall (坏人拦截召回率): {risk_recall:.4f} (↑ 1.0)")
         print(f"   - Default F1-Score (坏人 F1 评分):  {risk_default_f1:.4f} (↑ 1.0)")
+        print(f"📊 [Section 4.5 - Top-K Risk Screening Business Utility]")
+        print(f"   - Default Capture @ Top 5%  Auditing: {cap_5:.2f}% (↑ 100%)")
+        print(f"   - Default Capture @ Top 10% Auditing: {cap_10:.2f}% (↑ 100%)")
+        print(f"   - Default Capture @ Top 20% Auditing: {cap_20:.2f}% (↑ 100%)")
 
         print(f"📊 [🚀 Pillar 3 - Inter-Structure Dependency Preservation]")
         print(f"   - BDHD Discrepancy (HSIC 非线性依赖差异): {bdhd_discrepancy:.4f} (↓ 0.0)  <-- 🚀 纯新增")
@@ -510,7 +544,10 @@ class Evaluator:
             "val_risk_mf1": risk_macro_f1,
             "val_risk_precision": risk_precision,
             "val_risk_recall": risk_recall,
-            "val_risk_df1": risk_default_f1
+            "val_risk_df1": risk_default_f1,
+            "val_cap_5": cap_5,
+            "val_cap_10": cap_10,
+            "val_cap_20": cap_20,
         })
 
         return metrics_results

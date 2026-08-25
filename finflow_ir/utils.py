@@ -27,6 +27,9 @@ def create_system(df_table: pd.DataFrame, df_seq: pd.DataFrame):
         encoder=encoder,
         decoder=decoder,
         vector_field=vector_field
+        # ------------------w/o latent restoration----------------------------
+        # vector_field=None
+        # ------------------w/o latent restoration----------------------------
     ).to(device)
 
     return dataset, system

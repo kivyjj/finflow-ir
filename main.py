@@ -128,7 +128,8 @@ if __name__ == '__main__':
     train_labels = risk_labels[train_idx]
     positive_samples = np.sum(train_labels == 0)
     negative_samples = np.sum(train_labels == 1)
-    system.pos_weight = float(positive_samples) / float(max(negative_samples, 1))
+    raw_pos_weight = float(positive_samples) / float(max(negative_samples, 1))
+    system.pos_weight = min(20.0, raw_pos_weight)
     print(f"   [自适应 Loss 注册] 当前训练集坏人分类损失权重(pos_weight)已设定为: {system.pos_weight:.4f}")
 
     # ========================================================

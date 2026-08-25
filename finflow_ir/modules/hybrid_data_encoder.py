@@ -43,7 +43,7 @@ class MaskedHybridDataEncoder(nn.Module):
         self.seq_pool_attn = nn.MultiheadAttention(config.latent_dim, num_heads=4, batch_first=True)
 
         # 输出潜状态的归一化 (512 维)
-        # self.latent_norm = nn.LayerNorm(config.latent_dim * 2)
+        self.latent_norm = nn.LayerNorm(config.latent_dim * 2)
 
     def forward(self, table_num_data, table_cat_data, seq_data, seq_padding_mask,
                 mask_tab_num, mask_tab_cat, mask_seq_feat, mod_mask_tab, mod_mask_seq):
@@ -121,7 +121,7 @@ class MaskedHybridDataEncoder(nn.Module):
         # 5. 联合状态输出 (Incomplete Hypothesis / Perfect State)
         # =======================================================
         h_state = torch.cat([table_pooled, seq_pooled], dim=-1)
-        # h_state = self.latent_norm(h_state)
+        h_state = self.latent_norm(h_state)
 
         return h_state, z_table, z_seq
 

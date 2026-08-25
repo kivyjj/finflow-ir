@@ -14,6 +14,9 @@ class FlowMatchingSystem(nn.Module):
             encoder: MaskedHybridDataEncoder,
             decoder: HybridDataDecoder,
             vector_field: LatentRestorationVectorField
+            # ------------------w/o latent restoration----------------------------
+            # vector_field: None
+            # ------------------w/o latent restoration----------------------------
     ):
         super().__init__()
         self.encoder = encoder
@@ -21,9 +24,9 @@ class FlowMatchingSystem(nn.Module):
         self.vector_field = vector_field
         # 实例化无监督对称特征打捞器 (Symmetric Relational Aggregator, SRA)
         self.context_aggregator = CrossModalContextAggregator()
-        #------------------ablation study----------------------------
+        #------------------w/o bi att ----------------------------
         # self.context_aggregator = IndependentContextAggregator()
-        # ------------------ablation study---------------------------
+        # ------------------w/o bi att---------------------------
 
         # 上下文增强型风险分类头 (Context-Augmented Risk Head)
         risk_input_dim = config.latent_dim * 2 + config.hidden_dim * 2
@@ -211,16 +214,7 @@ class FlowMatchingSystem(nn.Module):
             weight = 0.5 + 0.5 * t
             recon_loss_path = (weight.squeeze(-1) * recon_loss_path_raw).mean()
             epoch_val = getattr(self, 'current_epoch', 1)
-            #
-            # # 融合重构损失
-            # if epoch_val <= 20:
-            #     w_teacher, w_path = 0.8, 0.2
-            # elif epoch_val <= 40:
-            #     w_teacher, w_path = 0.6, 0.4
-            # elif epoch_val <= 50:
-            #     w_teacher, w_path = 0.4, 0.6
-            # else:
-            #     w_teacher, w_path = 0.2, 0.8
+
             w_teacher, w_path = 0.6, 0.4
             recon_loss = w_teacher * recon_loss_teacher + w_path * recon_loss_path
 
@@ -283,6 +277,9 @@ class FlowMatchingSystem(nn.Module):
             )
             target_velocity = h1.detach() - h0
             flow_loss = F.mse_loss(pred_velocity_flow, target_velocity, reduction='mean')
+            # ------------------w/o latent restoration----------------------------
+            # flow_loss = torch.tensor(0.0, device=device)
+            # ------------------w/o latent restoration----------------------------
             # -----------------------------------
             # 阶段 6：总体联合优化
             # -----------------------------------
@@ -313,6 +310,9 @@ class FlowMatchingSystem(nn.Module):
             tab_context, seq_context = self.context_aggregator(h0, z_tab_stu, z_seq_stu, seq_padding_mask)
 
             h_restore = self.restore_latent(h0, tab_context, seq_context, steps=config.num_ode_steps)
+            # ------------------w/o latent restoration----------------------------
+            # h_restore = h0
+            # ------------------w/o latent restoration----------------------------
 
             # 推理时，分类器也同步合并高阶上下文进行无偏差决策
 
